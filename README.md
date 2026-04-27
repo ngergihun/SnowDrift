@@ -1,4 +1,4 @@
-# AutoScan
+# SnowDrift
 
 AutoScan contains PySide6 GUI tools and measurement scripts for neaSNOM AFM, rapid-scan, and step-scan workflows.
 
