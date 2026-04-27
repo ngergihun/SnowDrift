@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autoscan"
+version = "0.1.0"
+description = "GUI and scripts for neaSNOM AFM, rapid-scan, and step-scan measurement workflows."
+readme = "README.md"
+requires-python = ">=3.9,<3.11"
+authors = [
+    { name = "AutoScan contributors" }
+]
+dependencies = [
+    "matplotlib>=3.7",
+    "nest-asyncio>=1.5",
+    "numpy>=1.23",
+    "pyqtgraph>=0.13",
+    "PySide6>=6.5",
+    "PyYAML>=6.0",
+    "requests>=2.31",
+    "scikit-image>=0.20",
+    "scipy>=1.10",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ipykernel>=6.25",
+    "jupyter>=1.0",
+]
+
+[project.scripts]
+autoscan-gui = "step_scan_gui:main"
+
+[tool.setuptools]
+py-modules = [
+    "DriftCorrectedStepscan",
+    "Examples",
+    "Route",
+    "RouteGeneration",
+    "ScannerApp",
+    "TL_measurement",
+    "gui",
+    "step_scan_gui",
+]

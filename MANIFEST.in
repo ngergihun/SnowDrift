@@ -1,0 +1,8 @@
+include README.md
+include INSTALL.md
+include requirements.txt
+include requirements-dev.txt
+include config.yaml
+include settings.yaml
+include *.bat
+include *.ipynb

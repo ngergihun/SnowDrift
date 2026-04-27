@@ -1,0 +1,1 @@
+C:\Users\neaspec\AppData\Local\Programs\Python\Python39\python.exe step_scan_gui.py

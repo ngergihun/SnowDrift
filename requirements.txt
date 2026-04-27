@@ -1,0 +1,12 @@
+# Public Python dependencies for AutoScan.
+# The neaSNOM SDK packages (`nea_tools`, `neaspec`, and `Nea.*`) are installed
+# separately with the microscope/neaSCAN SDK and are not available from PyPI.
+matplotlib>=3.7
+nest-asyncio>=1.5
+numpy>=1.23
+pyqtgraph>=0.13
+PySide6>=6.5
+PyYAML>=6.0
+requests>=2.31
+scikit-image>=0.20
+scipy>=1.10
