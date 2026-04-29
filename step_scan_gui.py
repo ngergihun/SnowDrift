@@ -13,6 +13,7 @@ import sys
 import math
 from dataclasses import dataclass
 
+import numpy as np
 from PySide6.QtCore import QObject, QPointF, QThread, QRectF, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QIcon, QImage, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
@@ -1231,6 +1232,37 @@ class ImagePreview(QWidget):
         self.update()
         event.accept()
 
+class NoPopUpQComboBox(QComboBox):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._wheel_accumulator = 0
+        self._wheel_threshold = 80
+
+    def valueChanged(self):
+        pass
+
+    def showPopup(self, /):
+        pass
+
+    def wheelEvent(self, event):
+        self._wheel_accumulator += event.angleDelta().y()
+
+        while abs(self._wheel_accumulator) >= self._wheel_threshold:
+            if self._wheel_accumulator > 0:
+                self._change_index(1)  # wheel up
+                self._wheel_accumulator -= self._wheel_threshold
+            else:
+                self._change_index(-1)   # wheel down
+                self._wheel_accumulator += self._wheel_threshold
+
+        event.accept()
+
+    def _change_index(self, step):
+        new_index = self.currentIndex() + step
+
+        if 0 <= new_index < self.count():
+            self.setCurrentIndex(new_index)
+
 
 class ParameterPanel(QWidget):
     parameters_changed = Signal(object)
@@ -1326,9 +1358,11 @@ class ParameterPanel(QWidget):
             self._pair_widget(self.pixel_area_x, self.pixel_area_y, "px"),
         )
 
-        self.integration_time = self._float_spin(0.1, 50.0, decimals=1)
+        # self.integration_time = self._float_spin(0.1, 50.0, decimals=1)
+        self.integration_time_combo = self._integration_time_combo()
         self.rotation = self._float_spin(0.0, 360.0, decimals=1)
-        form.addRow("Integration time", self._unit_widget(self.integration_time, "ms"))
+        # form.addRow("Integration time", self._unit_widget(self.integration_time, "ms"))
+        form.addRow("Integration time", self._unit_widget(self.integration_time_combo, "ms"))
         form.addRow("Rotation", self._unit_widget(self.rotation, "deg"))
 
         return group
@@ -1355,12 +1389,12 @@ class ParameterPanel(QWidget):
         group = QGroupBox("Rapid scan parameters")
         form = QFormLayout(group)
 
-        self.rapid_interferometer_center = self._float_spin(0.0, 100000.0, decimals=2)
+        self.rapid_interferometer_center = self._float_spin(0.0, 800.0, decimals=2)
         self.rapid_interferometer_center.setFixedWidth(int(INPUT_WIDTH * 0.8))
         self.rapid_interferometer_center.setSingleStep(0.01)
-        self.rapid_interferometer_center.setValue(400.00)
+        self.rapid_interferometer_center.setValue(600.00)
 
-        self.rapid_interferometer_distance = self._float_spin(0.0, 100000.0, decimals=2)
+        self.rapid_interferometer_distance = self._float_spin(0.0, 1024.0, decimals=2)
         self.rapid_interferometer_distance.setFixedWidth(int(INPUT_WIDTH * 0.8))
         self.rapid_interferometer_distance.setSingleStep(0.01)
         self.rapid_interferometer_distance.setValue(800.00)
@@ -1425,6 +1459,18 @@ class ParameterPanel(QWidget):
 
         return group
 
+    def _integration_time_combo(self):
+        int_time = NoPopUpQComboBox()
+        int_time.setEditable(False)
+        int_time.setFixedWidth(88)
+        int_time.addItems(
+            # This will not return the same number as NeaScan but that shouldn't be a problem
+            #  When NeaScan starts the measruement, it will snap to the closest valid value
+            [ str(np.round(n*0.4096, 1)) for n in range(200) ]
+        )
+
+        return int_time
+
     def _float_spin(self, minimum, maximum, decimals=3):
         spin = QDoubleSpinBox()
         spin.setRange(minimum, maximum)
@@ -1453,26 +1499,42 @@ class ParameterPanel(QWidget):
         layout.addStretch(1)
         return widget
 
+    def step_control(self, control, step):
+        if isinstance(control, (QSpinBox, QDoubleSpinBox)):
+            control.stepBy(step)
+
+        elif isinstance(control, QComboBox):
+            index = control.currentIndex()
+            count = control.count()
+
+            if count == 0:
+                return
+
+            new_index = index + step
+
+            new_index = max(0, min(new_index, count - 1))
+
+            control.setCurrentIndex(new_index)
+
     def _adjuster_widget(self, control):
         widget = QWidget()
         layout = QHBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(3)
         button_height = control.height()#or control.sizeHint().height()
-        print("Button height:", button_height)
 
         minus = QToolButton()
         minus.setText("-")
         minus.setToolTip("Decrease")
         minus.setFixedSize(30, 30)
-        minus.clicked.connect(lambda checked=False, control=control: control.stepBy(-1))
+        minus.clicked.connect(lambda checked=False, control=control: self.step_control(control, -1))
 
         plus = QToolButton()
         plus.setText("+")
         plus.setToolTip("Increase")
         plus.setFixedSize(30, 30)
         # plus.setFixedSize(24, button_height)
-        plus.clicked.connect(lambda checked=False, control=control: control.stepBy(1))
+        plus.clicked.connect(lambda checked=False, control=control: self.step_control(control, 1))
 
         layout.addWidget(control)
         layout.addWidget(minus)
@@ -1563,7 +1625,16 @@ class ParameterPanel(QWidget):
         self.scan_area_y.setValue(self.parameters.scan_area_y)
         self.pixel_area_x.setValue(self.parameters.pixel_area_x)
         self.pixel_area_y.setValue(self.parameters.pixel_area_y)
-        self.integration_time.setValue(self.parameters.integration_time)
+
+        items = [self.integration_time_combo.itemText(i) for i in range(self.integration_time_combo.count())]
+
+        closest_index = min(
+            range(len(items)),
+            key=lambda i: abs(float(items[i]) - self.parameters.integration_time)
+        )
+
+        self.integration_time_combo.setCurrentIndex(closest_index)
+
         self.rotation.setValue(self.parameters.rotation)
         self.ifg_start_pos.setValue(self.parameters.ifg_start_pos)
         self.ifg_end_pos.setValue(self.parameters.ifg_end_pos)
@@ -1582,7 +1653,7 @@ class ParameterPanel(QWidget):
             self.scan_area_y,
             self.pixel_area_x,
             self.pixel_area_y,
-            self.integration_time,
+            self.integration_time_combo,
             self.rotation,
             self.ifg_start_pos,
             self.ifg_end_pos,
@@ -1592,7 +1663,12 @@ class ParameterPanel(QWidget):
         ]
 
         for control in controls:
-            control.valueChanged.connect(self._emit_parameters)
+            if isinstance(control, (QDoubleSpinBox, QDoubleSpinBox)):
+                control.valueChanged.connect(self._emit_parameters)
+
+            elif isinstance(control, NoPopUpQComboBox):
+                control.currentIndexChanged.connect(self._emit_parameters)
+
         self.drift_image.currentTextChanged.connect(self._emit_parameters)
 
     def _emit_parameters(self):
@@ -1610,7 +1686,7 @@ class ParameterPanel(QWidget):
             scan_area_y=self.scan_area_y.value(),
             pixel_area_x=self.pixel_area_x.value(),
             pixel_area_y=self.pixel_area_y.value(),
-            integration_time=self.integration_time.value(),
+            integration_time=float(self.integration_time_combo.currentText()),
             rotation=self.rotation.value(),
             ifg_start_pos=self.ifg_start_pos.value(),
             ifg_end_pos=self.ifg_end_pos.value(),
@@ -1932,7 +2008,7 @@ class StepScanGui(QMainWindow):
         self.get_image_button = QPushButton("Measure Single")
         self.get_image_button.setObjectName("measureButton")
         self.get_image_button.setIcon(self._material_icon("measure"))
-        self.start_sequence_button = QPushButton("Start sequence")
+        self.start_sequence_button = QPushButton("Start Sequence")
         self.start_sequence_button.setIcon(self._material_icon("play"))
 
         self.get_image_button.clicked.connect(self.get_image)
