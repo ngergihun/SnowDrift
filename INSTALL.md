@@ -50,7 +50,7 @@ autoscan-gui
 Or:
 
 ```powershell
-python step_scan_gui.py
+python step_scan_app.py
 ```
 
 ## Troubleshooting

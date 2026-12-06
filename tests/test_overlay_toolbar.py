@@ -1,0 +1,400 @@
+import os
+import unittest
+from dataclasses import replace
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from step_scan_app import StepScanGui, StepScanParameters
+
+
+class OverlayToolbarTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.window = StepScanGui()
+        self.window.show()
+        self.app.processEvents()
+
+    def tearDown(self):
+        self.window.close()
+
+    def test_toolbar_position_and_editing_follow_active_tab(self):
+        tabs = self.window.parameter_panel.tabs
+        toolbar = self.window.overlay_toolbar
+        self.assertTrue(toolbar.isVisible())
+        self.assertFalse(toolbar.isEnabled())
+        self.assertFalse(self.window.image_preview.overlay_editing_enabled)
+        preview_panel = self.window.image_preview.parentWidget()
+        self.assertGreater(toolbar.x(), preview_panel.geometry().right())
+        buttons = list(self.window.overlay_tool_buttons.values())
+        self.assertTrue(all(button.x() == buttons[0].x() for button in buttons))
+        self.assertTrue(all(a.y() < b.y() for a, b in zip(buttons, buttons[1:])))
+
+        tabs.setCurrentIndex(2)
+        self.assertTrue(toolbar.isVisible())
+        self.assertFalse(toolbar.isEnabled())
+        self.assertFalse(self.window.image_preview.overlay_editing_enabled)
+
+        tabs.setCurrentIndex(1)
+        self.app.processEvents()
+        self.assertTrue(toolbar.isVisible())
+        self.assertTrue(toolbar.isEnabled())
+        self.assertTrue(self.window.image_preview.overlay_editing_enabled)
+
+        self.window.overlay_tool_buttons["line"].click()
+        self.assertEqual(self.window.image_preview.active_tool, "line")
+        tabs.setCurrentIndex(0)
+        self.assertTrue(toolbar.isVisible())
+        self.assertFalse(toolbar.isEnabled())
+        self.assertFalse(self.window.image_preview.overlay_editing_enabled)
+        tabs.setCurrentIndex(1)
+        self.assertTrue(self.window.overlay_tool_buttons["point"].isChecked())
+        self.assertEqual(self.window.image_preview.active_tool, "point")
+
+        preview = self.window.image_preview
+        QTest.mouseClick(preview, Qt.LeftButton, pos=preview._canvas_rect().center().toPoint())
+        self.assertEqual(preview.overlays[-1]["type"], "point")
+
+    def test_reference_tool_is_in_overview_area_select_and_exclusive(self):
+        panel = self.window.parameter_panel
+        reference = panel.drift_reference_area
+        self.assertNotIn("scan_region", self.window.overlay_tool_buttons)
+        area_group = reference.parentWidget()
+        self.assertEqual(area_group.title(), "Drift reference")
+        self.assertEqual(area_group.layout().labelForField(reference).text(), "Reference area")
+        self.assertTrue(reference.isEnabled())
+        self.assertFalse(reference.icon().isNull())
+
+        reference.click()
+        self.assertTrue(reference.isChecked())
+        self.assertEqual(self.window.image_preview.active_tool, "scan_region")
+        self.assertTrue(self.window.image_preview.overlay_editing_enabled)
+        self.assertFalse(self.window.overlay_toolbar.isEnabled())
+        self.assertFalse(self.window.overlay_tool_buttons["point"].isChecked())
+        panel.tabs.setCurrentIndex(1)
+        self.assertFalse(reference.isChecked())
+        self.assertEqual(self.window.image_preview.active_tool, "point")
+        self.window.overlay_tool_buttons["line"].click()
+        self.assertEqual(self.window.image_preview.active_tool, "line")
+        panel.tabs.setCurrentIndex(0)
+        reference.click()
+        panel.rapid_drift_enabled.setChecked(True)
+        panel.rapid_drift_enabled.setChecked(False)
+        self.assertTrue(reference.isEnabled())
+        self.assertTrue(reference.isChecked())
+        self.assertEqual(self.window.image_preview.active_tool, "scan_region")
+        self.assertTrue(self.window.image_preview.overlay_editing_enabled)
+
+        panel.tabs.setCurrentIndex(1)
+        panel.tabs.setCurrentIndex(0)
+        self.assertFalse(reference.isChecked())
+        self.assertEqual(self.window.image_preview.active_tool, "point")
+        self.assertFalse(self.window.image_preview.overlay_editing_enabled)
+
+    def test_scan_region_emits_physical_bounds_without_points(self):
+        panel = self.window.parameter_panel
+        panel.scanner_position_x.setValue(50)
+        panel.scanner_position_y.setValue(40)
+        panel.scan_area_x.setValue(10)
+        panel.scan_area_y.setValue(8)
+        self.app.processEvents()
+        panel.drift_reference_position_lock.click()
+        panel.drift_reference_scan_area_lock.click()
+        reference = panel.reference_area_parameters
+        reference_before = replace(reference)
+        panel.drift_reference_area.click()
+        preview = self.window.image_preview
+        original = panel.current_parameters()
+        results = []
+        preview.scan_region_selected.connect(results.append)
+
+        def assert_reference_matches(selected):
+            for name, control in (
+                ("scanner_position_x", panel.drift_reference_position_x),
+                ("scanner_position_y", panel.drift_reference_position_y),
+                ("scan_area_x", panel.drift_reference_scan_area_x),
+                ("scan_area_y", panel.drift_reference_scan_area_y),
+            ):
+                value = getattr(reference, name)
+                self.assertEqual(value, control.value())
+                self.assertAlmostEqual(value, getattr(selected, name), delta=0.00005)
+            self.assertEqual(reference.pixel_area_x, reference_before.pixel_area_x)
+            self.assertEqual(reference.pixel_area_y, reference_before.pixel_area_y)
+            self.assertEqual(reference.integration_time, reference_before.integration_time)
+            self.assertEqual(reference.rotation, reference_before.rotation)
+
+        canvas = preview._canvas_rect()
+        start = (canvas.center() + (canvas.bottomRight() - canvas.center()) * 0.6).toPoint()
+        end = (canvas.center() + (canvas.topLeft() - canvas.center()) * 0.4).toPoint()
+        start_phys = preview._screen_to_phys(start)
+        end_phys = preview._screen_to_phys(end)
+
+        QTest.mousePress(preview, Qt.LeftButton, pos=start)
+        QTest.mouseMove(preview, end)
+        QTest.mouseRelease(preview, Qt.LeftButton, pos=end)
+
+        self.assertEqual(len(results), 1)
+        selected = results[0]
+        self.assertIsInstance(selected, StepScanParameters)
+        self.assertAlmostEqual(selected.scanner_position_x, (start_phys.x() + end_phys.x()) / 2)
+        self.assertAlmostEqual(selected.scanner_position_y, (start_phys.y() + end_phys.y()) / 2)
+        self.assertAlmostEqual(selected.scan_area_x, abs(start_phys.x() - end_phys.x()))
+        self.assertAlmostEqual(selected.scan_area_y, abs(start_phys.y() - end_phys.y()))
+        self.assertEqual(
+            selected,
+            replace(
+                original,
+                scanner_position_x=selected.scanner_position_x,
+                scanner_position_y=selected.scanner_position_y,
+                scan_area_x=selected.scan_area_x,
+                scan_area_y=selected.scan_area_y,
+            ),
+        )
+        self.assertEqual(panel.current_parameters(), original)
+        self.assertIs(panel.reference_area_parameters, reference)
+        assert_reference_matches(selected)
+        self.assertFalse(panel.drift_reference_position_lock.isChecked())
+        self.assertFalse(panel.drift_reference_scan_area_lock.isChecked())
+        self.assertTrue(panel.drift_reference_area.isEnabled())
+        self.assertFalse(panel.drift_reference_area.isChecked())
+        self.assertFalse(preview.overlay_editing_enabled)
+        self.assertEqual(preview.active_tool, "point")
+        self.assertTrue(self.window.overlay_tool_buttons["point"].isChecked())
+        overlay = preview.overlays[-1]
+        self.assertEqual(overlay["type"], "scan_region")
+        self.assertEqual(preview._generated_points(overlay), [])
+        self.assertNotIn("spacing_x", overlay)
+
+        corner = preview._phys_to_screen(preview._rect_corners(overlay)[0]).toPoint()
+        new_corner = corner + (end - start) / 5
+        QTest.mousePress(preview, Qt.LeftButton, pos=corner)
+        QTest.mouseMove(preview, new_corner)
+        QTest.mouseRelease(preview, Qt.LeftButton, pos=new_corner)
+        self.assertEqual(len(results), 2)
+        self.assertFalse(panel.drift_reference_area.isChecked())
+        left, right, bottom, top = preview._normalized_rect(overlay)
+        self.assertAlmostEqual(results[-1].scanner_position_x, (left + right) / 2, delta=0.00005)
+        self.assertAlmostEqual(results[-1].scan_area_y, top - bottom, delta=0.0001)
+        assert_reference_matches(results[-1])
+        self.assertEqual(preview._generated_points(overlay), [])
+
+        center = preview._phys_to_screen((overlay["points"][0] + overlay["points"][1]) / 2).toPoint()
+        moved_center = center + type(center)(15, 10)
+        QTest.mousePress(preview, Qt.LeftButton, pos=center)
+        QTest.mouseMove(preview, moved_center)
+        QTest.mouseRelease(preview, Qt.LeftButton, pos=moved_center)
+        self.assertEqual(len(results), 3)
+        left, right, bottom, top = preview._normalized_rect(overlay)
+        self.assertAlmostEqual(results[-1].scanner_position_y, (bottom + top) / 2, delta=0.00005)
+        assert_reference_matches(results[-1])
+        self.assertFalse(panel.drift_reference_area.isChecked())
+
+        with patch.object(preview, "_show_spacing_dialog") as spacing:
+            QTest.mouseDClick(preview, Qt.LeftButton, pos=preview._phys_to_screen(overlay["points"][0]).toPoint())
+        spacing.assert_not_called()
+        preview._paint_overlay_grid(overlay)
+        self.assertNotIn("spacing_x", overlay)
+
+    def test_scan_region_rejects_zero_width(self):
+        self.window.parameter_panel.drift_reference_area.click()
+        preview = self.window.image_preview
+        reference_before = replace(self.window.reference_area_parameters)
+        results = []
+        preview.scan_region_selected.connect(results.append)
+        start = preview._canvas_rect().center().toPoint()
+        end = start + type(start)(0, 30)
+        QTest.mousePress(preview, Qt.LeftButton, pos=start)
+        QTest.mouseMove(preview, end)
+        QTest.mouseRelease(preview, Qt.LeftButton, pos=end)
+        self.assertEqual(results, [])
+        self.assertEqual(preview.overlays, [])
+        self.assertEqual(self.window.reference_area_parameters, reference_before)
+        self.assertTrue(self.window.parameter_panel.drift_reference_area.isChecked())
+        self.assertTrue(preview.overlay_editing_enabled)
+
+    def test_reference_rejects_unrepresentable_selection(self):
+        panel = self.window.parameter_panel
+        preview = self.window.image_preview
+        original = replace(panel.reference_area_parameters)
+
+        for selected, message in (
+            (replace(panel.current_parameters(), scanner_position_x=-1), "outside"),
+            (replace(panel.current_parameters(), scan_area_x=0.00001), "too small"),
+        ):
+            with self.subTest(message=message):
+                preview.scan_region_selected.emit(selected)
+                self.assertEqual(panel.reference_area_parameters, original)
+                self.assertIn(message, self.window.statusBar().currentMessage())
+
+    def test_reference_fields_update_one_rectangle_across_tab_changes_and_deletion(self):
+        panel = self.window.parameter_panel
+        preview = self.window.image_preview
+        panel.scanner_position_x.setValue(50)
+        panel.scanner_position_y.setValue(40)
+        panel.scan_area_x.setValue(10)
+        panel.scan_area_y.setValue(8)
+        panel.drift_reference_position_x.setValue(49)
+        self.assertEqual(preview.overlays, [])
+        panel.drift_reference_area.click()
+        canvas = preview._canvas_rect()
+
+        def draw(x1, y1, x2, y2):
+            start = (canvas.topLeft() + type(canvas.topLeft())(
+                canvas.width() * x1, canvas.height() * y1
+            )).toPoint()
+            end = (canvas.topLeft() + type(canvas.topLeft())(
+                canvas.width() * x2, canvas.height() * y2
+            )).toPoint()
+            QTest.mousePress(preview, Qt.LeftButton, pos=start)
+            QTest.mouseMove(preview, end)
+            QTest.mouseRelease(preview, Qt.LeftButton, pos=end)
+
+        def assert_bounds():
+            left, right, bottom, top = preview._normalized_rect(preview.reference_overlay)
+            reference = panel.reference_area_parameters
+            self.assertAlmostEqual((left + right) / 2, reference.scanner_position_x)
+            self.assertAlmostEqual((bottom + top) / 2, reference.scanner_position_y)
+            self.assertAlmostEqual(right - left, reference.scan_area_x)
+            self.assertAlmostEqual(top - bottom, reference.scan_area_y)
+
+        draw(0.4, 0.4, 0.6, 0.6)
+        first = preview.reference_overlay
+        self.assertIsNotNone(first)
+        events = []
+        preview.scan_region_selected.connect(events.append)
+        for control, value in (
+            (panel.drift_reference_position_x, 51),
+            (panel.drift_reference_position_y, 41),
+            (panel.drift_reference_scan_area_x, 3.2),
+            (panel.drift_reference_scan_area_y, 2.4),
+        ):
+            control.setValue(value)
+            assert_bounds()
+        self.assertEqual(events, [])
+        panel.drift_reference_scan_area_lock.click()
+        panel.drift_reference_scan_area_x.setValue(2.2)
+        self.assertEqual(panel.reference_area_parameters.scan_area_y, 2.2)
+        assert_bounds()
+
+        panel.tabs.setCurrentIndex(1)
+        panel.drift_reference_position_x.setValue(52)
+        assert_bounds()
+        panel.tabs.setCurrentIndex(0)
+        panel.drift_reference_area.click()
+        draw(0.1, 0.1, 0.25, 0.25)
+        self.assertIsNot(preview.reference_overlay, first)
+        self.assertEqual(sum(overlay["type"] == "scan_region" for overlay in preview.overlays), 1)
+        assert_bounds()
+
+        center = preview._phys_to_screen(
+            (preview.reference_overlay["points"][0] + preview.reference_overlay["points"][1]) / 2
+        ).toPoint()
+        QTest.mouseClick(preview, Qt.LeftButton, pos=center)
+        preview.delete_selected_overlay()
+        self.assertIsNone(preview.reference_overlay)
+        panel.drift_reference_scan_area_x.setValue(1.5)
+        self.assertEqual(preview.overlays, [])
+
+    def test_inactive_reference_tool_only_edits_reference_in_overview(self):
+        panel = self.window.parameter_panel
+        preview = self.window.image_preview
+        panel.tabs.setCurrentIndex(1)
+        canvas = preview._canvas_rect()
+        point_pos = (canvas.topLeft() + type(canvas.topLeft())(
+            canvas.width() * 0.1, canvas.height() * 0.1
+        )).toPoint()
+        QTest.mouseClick(preview, Qt.LeftButton, pos=point_pos)
+        point = preview.overlays[0]
+        point_before = point["points"][0]
+
+        panel.tabs.setCurrentIndex(0)
+        panel.drift_reference_area.click()
+        start = (canvas.topLeft() + type(canvas.topLeft())(
+            canvas.width() * 0.4, canvas.height() * 0.4
+        )).toPoint()
+        end = (canvas.topLeft() + type(canvas.topLeft())(
+            canvas.width() * 0.6, canvas.height() * 0.6
+        )).toPoint()
+        QTest.mousePress(preview, Qt.LeftButton, pos=start)
+        QTest.mouseMove(preview, end)
+        QTest.mouseRelease(preview, Qt.LeftButton, pos=end)
+        self.assertFalse(panel.drift_reference_area.isChecked())
+        reference_before = replace(panel.reference_area_parameters)
+
+        QTest.mousePress(preview, Qt.LeftButton, pos=point_pos)
+        QTest.mouseMove(preview, point_pos + type(point_pos)(20, 20))
+        QTest.mouseRelease(preview, Qt.LeftButton, pos=point_pos + type(point_pos)(20, 20))
+        self.assertEqual(point["points"][0], point_before)
+        self.assertEqual(len(preview.overlays), 2)
+        self.assertEqual(panel.reference_area_parameters, reference_before)
+
+        panel.tabs.setCurrentIndex(2)
+        center = preview._phys_to_screen(
+            (preview.reference_overlay["points"][0] + preview.reference_overlay["points"][1]) / 2
+        ).toPoint()
+        QTest.mousePress(preview, Qt.LeftButton, pos=center)
+        QTest.mouseMove(preview, center + type(center)(20, 20))
+        QTest.mouseRelease(preview, Qt.LeftButton, pos=center + type(center)(20, 20))
+        self.assertEqual(panel.reference_area_parameters, reference_before)
+
+    def test_rejected_new_rectangle_preserves_existing_reference(self):
+        panel = self.window.parameter_panel
+        preview = self.window.image_preview
+        panel.scanner_position_x.setValue(0)
+        panel.scanner_position_y.setValue(0)
+        panel.scan_area_x.setValue(10)
+        panel.scan_area_y.setValue(10)
+        panel.drift_reference_area.click()
+        canvas = preview._canvas_rect()
+
+        def draw(x1, x2):
+            start = (canvas.topLeft() + type(canvas.topLeft())(
+                canvas.width() * x1, canvas.height() * 0.2
+            )).toPoint()
+            end = (canvas.topLeft() + type(canvas.topLeft())(
+                canvas.width() * x2, canvas.height() * 0.4
+            )).toPoint()
+            QTest.mousePress(preview, Qt.LeftButton, pos=start)
+            QTest.mouseMove(preview, end)
+            QTest.mouseRelease(preview, Qt.LeftButton, pos=end)
+
+        draw(0.65, 0.85)
+        original_overlay = preview.reference_overlay
+        original_parameters = replace(panel.reference_area_parameters)
+        panel.drift_reference_area.click()
+        draw(0.1, 0.3)
+        self.assertIs(preview.reference_overlay, original_overlay)
+        self.assertEqual(preview.overlays, [original_overlay])
+        self.assertEqual(panel.reference_area_parameters, original_parameters)
+        self.assertIn("outside", self.window.statusBar().currentMessage())
+        self.assertTrue(panel.drift_reference_area.isChecked())
+
+    def test_reference_selection_does_not_edit_rapid_scan_overlays(self):
+        panel = self.window.parameter_panel
+        preview = self.window.image_preview
+        panel.tabs.setCurrentIndex(1)
+        center = preview._canvas_rect().center().toPoint()
+        QTest.mouseClick(preview, Qt.LeftButton, pos=center)
+        self.assertEqual(preview.overlays[0]["type"], "point")
+        point = preview.overlays[0]["points"][0]
+
+        panel.tabs.setCurrentIndex(0)
+        panel.drift_reference_area.click()
+        end = center + type(center)(30, 30)
+        QTest.mousePress(preview, Qt.LeftButton, pos=center)
+        QTest.mouseMove(preview, end)
+        QTest.mouseRelease(preview, Qt.LeftButton, pos=end)
+
+        self.assertEqual(preview.overlays[0]["points"][0], point)
+        self.assertEqual(preview.overlays[-1]["type"], "scan_region")
+
+
+if __name__ == "__main__":
+    unittest.main()

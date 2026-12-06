@@ -30,7 +30,7 @@ dev = [
 ]
 
 [project.scripts]
-autoscan-gui = "step_scan_gui:main"
+autoscan-gui = "step_scan_app:main"
 
 [tool.setuptools]
 py-modules = [
@@ -41,5 +41,6 @@ py-modules = [
     "ScannerApp",
     "TL_measurement",
     "gui",
-    "step_scan_gui",
+    "scan_control",
+    "step_scan_app",
 ]

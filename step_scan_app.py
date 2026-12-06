@@ -8,18 +8,18 @@ The microscope measurement stack is imported lazily when connecting, so the GUI
 can still open on machines without the neaSNOM SDK.
 """
 
-import os
 import sys
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
-from PySide6.QtCore import QObject, QPointF, QThread, QRectF, Qt, Signal, Slot
+from PySide6.QtCore import QLocale, QObject, QPointF, QThread, QRectF, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QIcon, QImage, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractSpinBox,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -43,6 +43,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from scan_control import CustomWhiteLightScan, neaSNOM
 
 
 HOST = "nea-server"
@@ -152,6 +154,14 @@ QComboBox:focus,
 QLineEdit:focus {
     border: 2px solid #ff1493;
 }
+QDoubleSpinBox#parameterSpinBox::up-button,
+QDoubleSpinBox#parameterSpinBox::down-button,
+QSpinBox#parameterSpinBox::up-button,
+QSpinBox#parameterSpinBox::down-button {
+    subcontrol-origin: border;
+    width: 0px;
+    border: none;
+}
 QComboBox::drop-down {
     border: 0;
     width: 22px;
@@ -243,126 +253,31 @@ def material_style(accent="#ff1493", accent_container="#ffd6ea"):
     )
 
 
-def _import_nea_tools():
-    try:
-        import nea_tools
-    except TypeError as error:
-        if "'type' object is not subscriptable" not in str(error):
-            raise
-        _load_nea_tools_connect_with_postponed_annotations()
-        import nea_tools
-    return nea_tools
-
-
-def _load_nea_tools_connect_with_postponed_annotations():
-    import __future__
-    import importlib.machinery
-    import importlib.util
-    import site
-    import types
-
-    for module_name in list(sys.modules):
-        if module_name == "nea_tools" or module_name.startswith("nea_tools."):
-            del sys.modules[module_name]
-
-    connect_path = _find_nea_tools_connect_path(site)
-    loader = importlib.machinery.SourceFileLoader(
-        "nea_tools.utils.connect",
-        connect_path,
-    )
-    spec = importlib.util.spec_from_loader(
-        "nea_tools.utils.connect",
-        loader,
-        origin=connect_path,
-    )
-    module = types.ModuleType("nea_tools.utils.connect")
-    module.__file__ = connect_path
-    module.__loader__ = loader
-    module.__package__ = "nea_tools.utils"
-    module.__spec__ = spec
-
-    with open(connect_path, encoding="utf-8") as source_file:
-        source = source_file.read()
-    code = compile(
-        source,
-        connect_path,
-        "exec",
-        flags=__future__.annotations.compiler_flag,
-        dont_inherit=True,
-    )
-    sys.modules["nea_tools.utils.connect"] = module
-    exec(code, module.__dict__)
-
-
-def _find_nea_tools_connect_path(site_module):
-    search_roots = []
-    try:
-        search_roots.extend(site_module.getsitepackages())
-    except AttributeError:
-        pass
-    try:
-        search_roots.append(site_module.getusersitepackages())
-    except AttributeError:
-        pass
-    search_roots.extend(sys.path)
-
-    for root in search_roots:
-        if not root:
-            continue
-        candidate = os.path.join(root, "nea_tools", "utils", "connect.py")
-        if os.path.isfile(candidate):
-            return candidate
-    raise ModuleNotFoundError("Could not find nea_tools.utils.connect")
-
-
 class InstrumentConnectionWorker(QObject):
     connected = Signal(object, object, object, object, object)
     failed = Signal(str)
     finished = Signal()
 
-    def __init__(self, host, fingerprint, path_to_dll, contact_ta_percentage):
+    def __init__(self, host, fingerprint, path_to_dll):
         super().__init__()
         self.host = host
         self.fingerprint = fingerprint
         self.path_to_dll = path_to_dll
-        self.contact_ta_percentage = contact_ta_percentage
 
     @Slot()
     def run(self):
         try:
-            project_root = os.path.dirname(os.path.abspath(__file__))
-            if project_root not in sys.path:
-                sys.path.insert(0, project_root)
-
-            # nea_tools uses asyncio internally; worker threads need their own loop.
-            import asyncio
-            import nest_asyncio
-
-            _import_nea_tools()
-            from Scripts.TL_measurement import TLHandler
-
-            try:
-                loop = asyncio.get_event_loop()
-            except RuntimeError:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-            nest_asyncio.apply(loop)
-
-            handler = TLHandler(self.contact_ta_percentage, verbose=True)
-            context, nea, approach_sample, depart_sample = handler.connect_to_neasnom(
-                self.host,
-                self.fingerprint,
-                self.path_to_dll,
-            )
+            handler = neaSNOM(self.path_to_dll, self.fingerprint, self.host)
+            handler.connect_to_sensor()
         except Exception as error:
             self.failed.emit(str(error))
         else:
             self.connected.emit(
                 handler,
-                context,
-                nea,
-                approach_sample,
-                depart_sample,
+                handler.context,
+                handler.nea,
+                handler.approach_sample,
+                handler.depart_sample,
             )
         finally:
             self.finished.emit()
@@ -381,12 +296,10 @@ class InstrumentDisconnectWorker(QObject):
     def run(self):
         try:
             if self.handler is not None:
-                self.handler.disconnect_from_neasnom()
+                self.handler.close(depart=True)
         except Exception as error:
             try:
-                nea_tools = _import_nea_tools()
-
-                nea_tools.disconnect()
+                self.handler.close()
             except Exception as fallback_error:
                 self.failed.emit(f"{error}\n\nFallback disconnect failed: {fallback_error}")
             else:
@@ -398,91 +311,18 @@ class InstrumentDisconnectWorker(QObject):
             self.finished.emit()
 
 
-class GuiWhiteLightScan:
-    def __init__(self, context, mirror_pos=0.0, **custom_parameters):
-        self.context = context
-        import Nea.Client.SharedDefinitions as nea
-
-        self.nea = nea
-        self.scanparameters = self.context.Logic.DefaultScanParameters.Spawn()
-        self.scanparameters.ScanMode = self.nea.ScanMode.Whitelight
-        self.scanparameters.PhysicalRangeM = self.nea.Range()
-        self.scanparameters.PhysicalRangeM.Low = mirror_pos
-        self.scanparameters.PhysicalRangeM.High = mirror_pos
-        self._uuid = None
-        self._data = None
-        self._is_completed = False
-        self.set_custom_parameters(**custom_parameters)
-
-    def __enter__(self):
-        self.context.Logic.ScanStarted += self._on_scan_started
-        self.context.Logic.ScanEnded += self._on_scan_ended
-        return self
-
-    def __exit__(self, exception_type, exception_value, traceback):
-        self.context.Logic.ScanStarted -= self._on_scan_started
-        self.context.Logic.ScanEnded -= self._on_scan_ended
-
-    def set_custom_parameters(self, **custom_parameters):
-        custom_parameters.pop("LaserSourceTargetWavelength", None)
-        for key, value in custom_parameters.items():
-            setter = getattr(self.scanparameters, f"set_{key}")
-            setter(value)
-
-    def scan(self):
-        self.context.Logic.Scan.Execute(self.scanparameters)
-
-    def wait_for_scan(self):
-        from time import sleep
-
-        while self.context.Logic.get_IsScanning():
-            sleep(1)
-        sleep(0.5)
-
-    @property
-    def data(self):
-        if self._uuid is None:
-            return None
-
-        if self._data is None:
-            from nea_tools import database
-
-            self._data = {}
-            for signal in ("M", "O"):
-                for harmonic in range(0, 5):
-                    for ap in ("A", "P"):
-                        channel = f"{signal}{harmonic}{ap}"
-                        data = database.get_data(self._uuid, channel)
-                        if data is not None:
-                            self._data[channel] = data
-
-            for channel in ("EA", "EP", "M", "Z", "F"):
-                data = database.get_data(self._uuid, channel)
-                if data is not None:
-                    self._data[channel] = data
-
-        return self._data
-
-    def _on_scan_started(self, sender, args):
-        self._is_completed = False
-
-    def _on_scan_ended(self, sender, args):
-        self._uuid = args.ScanParameters.Uuid
-        self._is_completed = args.IsCompleted
-        self.scanparameters = args.ScanParameters
-
-
 class SingleMeasurementWorker(QObject):
-    measured = Signal(object, str, float)
+    measured = Signal(object, float)
     failed = Signal(str)
     finished = Signal()
 
-    def __init__(self, handler, context, approach_sample, parameters):
+    def __init__(self, handler, context, approach_sample, parameters, *, overview=False):
         super().__init__()
         self.handler = handler
         self.context = context
         self.approach_sample = approach_sample
         self.parameters = parameters
+        self.overview = overview
 
     @Slot()
     def run(self):
@@ -492,13 +332,12 @@ class SingleMeasurementWorker(QObject):
             if self.handler is None or not self.handler.connected:
                 raise ConnectionError("Instrument is not connected.")
 
-            scan_module = getattr(self.handler, "scan", None)
-            if scan_module is None:
-                from nea_tools.logic import scan as scan_module
-
             default_parameters = self.context.Logic.DefaultScanParameters.Spawn()
-            mirror_position = self.parameters.ifg_start_pos
-            scan_name = f"Single_WL_{mirror_position:.3f}_um"
+            mirror_position = (
+                self.parameters.mirror_position if self.overview
+                else self.parameters.ifg_start_pos
+            )
+            scan_name = f"{'Overview' if self.overview else 'Single'}_WL_{mirror_position:.3f}_um"
             scan_parameters = dict(
                 Name=scan_name,
                 PhysicalOffsetX=self.parameters.scanner_position_x,
@@ -507,18 +346,22 @@ class SingleMeasurementWorker(QObject):
                 PhysicalSizeY=self.parameters.scan_area_y,
                 TargetResolutionWidth=self.parameters.pixel_area_x,
                 TargetResolutionHeight=self.parameters.pixel_area_y,
-                Angle=self.parameters.rotation,
+                Angle=math.radians(self.parameters.rotation) if self.overview else self.parameters.rotation,
                 TargetMillisecondsPerPixel=self.parameters.integration_time,
                 LaserSourceTargetWavelength=default_parameters.LaserSourceTargetWavelength,
             )
-            if hasattr(scan_module, "Whitelight"):
+            scan_module = getattr(self.handler, "scan", None)
+            if not self.overview and scan_module is None:
+                from nea_tools.logic import scan as scan_module
+
+            if not self.overview and hasattr(scan_module, "Whitelight"):
                 measurement = scan_module.Whitelight(
                     PhysicalRangeM=(mirror_position, mirror_position),
                     **scan_parameters,
                 )
             else:
-                measurement = GuiWhiteLightScan(
-                    self.context,
+                measurement = CustomWhiteLightScan(
+                    self.handler,
                     mirror_position,
                     **scan_parameters,
                 )
@@ -530,14 +373,14 @@ class SingleMeasurementWorker(QObject):
             with measurement as white_light:
                 white_light.scan()
                 white_light.wait_for_scan()
+                if self.overview and not white_light.is_completed:
+                    raise RuntimeError("Overview Map scan did not complete.")
                 data = white_light.data
 
             if not data:
                 raise RuntimeError("Scan finished, but no data was returned.")
 
-            requested_channel = self.parameters.drift_image
-            channel = requested_channel if requested_channel in data else next(iter(data))
-            self.measured.emit(data[channel], channel, time() - start)
+            self.measured.emit(data, time() - start)
         except Exception as error:
             self.failed.emit(str(error))
         finally:
@@ -545,37 +388,49 @@ class SingleMeasurementWorker(QObject):
 
 
 @dataclass
-class StepScanParameters:
-    purge_delay: int = 1
-    scanner_position_x: float = 50.30
-    scanner_position_y: float = 48.13
+class BasicScanParameters:
+    scanner_position_x: float = 50.0
+    scanner_position_y: float = 50.0
     scan_area_x: float = 1.0
     scan_area_y: float = 1.0
     pixel_area_x: int = 67
     pixel_area_y: int = 67
     integration_time: float = 9.8
     rotation: float = 0.0
+
+@dataclass
+class WhiteLightScanParameters(BasicScanParameters):
+    mirror_position: float = 800.0
+
+@dataclass
+class StepScanParameters(WhiteLightScanParameters):
+    purge_delay: int = 1
     ifg_start_pos: float = 800.0
     ifg_end_pos: float = 0.0
     num_scans: int = 800
     restart_ifg_start_pos: float = 400.0
     restart_ifg_end_pos: float = 0.0
-    drift_image: str = "M1A"
 
 
 class ImagePreview(QWidget):
     """Image panel with physical axes and editable measurement overlays."""
 
     mouse_position_changed = Signal(str)
+    scan_region_selected = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setLocale(QLocale.c())
         self.parameters = StepScanParameters()
         self.image = None
         self.image_channel = ""
+        self.tip_position = QPointF(50.0, 50.0)
+        self.tip_marker_scale = 1.0
         self.active_tool = "point"
         self.overlay_editing_enabled = False
+        self.reference_editing_enabled = False
         self.overlays = []
+        self.reference_overlay = None
         self.selected_overlay = None
         self.drag_mode = None
         self.drag_anchor = None
@@ -587,6 +442,18 @@ class ImagePreview(QWidget):
 
     def set_parameters(self, parameters):
         self.parameters = parameters
+        self.update()
+
+    def set_tip_position(self, x, y):
+        if not math.isfinite(x) or not math.isfinite(y):
+            raise ValueError("Tip position coordinates must be finite.")
+        self.tip_position = QPointF(x, y)
+        self.update()
+
+    def set_tip_marker_scale(self, scale):
+        if not math.isfinite(scale) or scale <= 0:
+            raise ValueError("Tip marker scale must be finite and positive.")
+        self.tip_marker_scale = scale
         self.update()
 
     def set_image_data(self, data, channel):
@@ -754,6 +621,8 @@ class ImagePreview(QWidget):
 
     def _generated_points(self, overlay):
         kind = overlay["type"]
+        if kind == "scan_region":
+            return []
         if kind == "point":
             return overlay["points"]
 
@@ -800,10 +669,14 @@ class ImagePreview(QWidget):
                 points.append(QPointF(x, y))
         return points
 
-    def _hit_test(self, screen_point):
+    def _hit_test(self, screen_point, reference_only=False):
         for index in range(len(self.overlays) - 1, -1, -1):
             overlay = self.overlays[index]
             kind = overlay["type"]
+            if reference_only and overlay is not self.reference_overlay:
+                continue
+            if self.active_tool == "scan_region" and kind != "scan_region":
+                continue
             if kind == "point":
                 if self._point_distance(screen_point, self._phys_to_screen(overlay["points"][0])) <= 8:
                     return index, "point"
@@ -827,7 +700,7 @@ class ImagePreview(QWidget):
 
             phys = self._screen_to_phys(screen_point)
             left, right, bottom, top = self._normalized_rect(overlay)
-            if kind == "rectangle" and left <= phys.x() <= right and bottom <= phys.y() <= top:
+            if kind in ("rectangle", "scan_region") and left <= phys.x() <= right and bottom <= phys.y() <= top:
                 return index, "move"
             if kind == "ellipse":
                 rx = max((right - left) / 2.0, 1e-9)
@@ -855,14 +728,54 @@ class ImagePreview(QWidget):
         if self.selected_overlay is None:
             return
         if 0 <= self.selected_overlay < len(self.overlays):
+            if self.overlays[self.selected_overlay] is self.reference_overlay:
+                self.reference_overlay = None
             del self.overlays[self.selected_overlay]
         self.selected_overlay = None
         self.drag_mode = None
         self.drawing_overlay = None
         self.update()
 
+    def set_reference_area(self, parameters):
+        if self.reference_overlay is None:
+            return
+        x, y = parameters.scanner_position_x, parameters.scanner_position_y
+        half_x, half_y = parameters.scan_area_x / 2, parameters.scan_area_y / 2
+        self.reference_overlay["points"] = [
+            QPointF(x - half_x, y - half_y),
+            QPointF(x + half_x, y + half_y),
+        ]
+        self.update()
+
+    def accept_reference_area(self, parameters):
+        if self.selected_overlay is None:
+            return
+        overlay = self.overlays[self.selected_overlay]
+        if overlay["type"] != "scan_region":
+            return
+        if self.reference_overlay is not None and self.reference_overlay is not overlay:
+            for index, previous in enumerate(self.overlays):
+                if previous is self.reference_overlay:
+                    del self.overlays[index]
+                    if index < self.selected_overlay:
+                        self.selected_overlay -= 1
+                    break
+        self.reference_overlay = overlay
+        self.set_reference_area(parameters)
+
+    def reject_reference_area(self):
+        if self.selected_overlay is None:
+            return
+        overlay = self.overlays[self.selected_overlay]
+        if overlay is self.drawing_overlay:
+            del self.overlays[self.selected_overlay]
+            self.selected_overlay = None
+        elif overlay is self.reference_overlay and self.drag_original is not None:
+            overlay["points"] = self.drag_original
+        self.update()
+
     def _paint_overlay_grid(self, overlay):
-        if overlay["type"] == "point":
+        if overlay["type"] in ("point", "scan_region"):
             return
         if overlay["type"] == "line":
             overlay["spacing"] = PAINT_GRID_SPACING_UM
@@ -912,6 +825,7 @@ class ImagePreview(QWidget):
 
     def _show_spacing_dialog(self, overlay, global_position):
         dialog = QDialog(self)
+        dialog.setLocale(QLocale.c())
         dialog.setWindowTitle("Point spacing")
         layout = QFormLayout(dialog)
         original_spacing = {
@@ -1046,7 +960,7 @@ class ImagePreview(QWidget):
         else:
             corners = [self._phys_to_screen(corner) for corner in self._rect_corners(overlay)]
             rect = QRectF(corners[0], corners[2]).normalized()
-            if kind == "rectangle":
+            if kind in ("rectangle", "scan_region"):
                 painter.drawRect(rect)
             else:
                 painter.drawEllipse(rect)
@@ -1054,6 +968,35 @@ class ImagePreview(QWidget):
 
         if selected:
             self._draw_handles(painter, overlay)
+
+    def _draw_tip_position_marker(self, painter, canvas):
+        if self.parameters.scan_area_x <= 0 or self.parameters.scan_area_y <= 0:
+            return
+        position = self._phys_to_screen(self.tip_position)
+        if not canvas.contains(position):
+            return
+        painter.save()
+        painter.setClipRect(canvas)
+        painter.translate(position)
+        painter.scale(self.tip_marker_scale, self.tip_marker_scale)
+        painter.setBrush(Qt.NoBrush)
+        segments = [
+            (-27, 0, -10, 0), (10, 0, 27, 0),
+            (0, -27, 0, -10), (0, 10, 0, 27),
+            (-5, 0, 5, 0), (0, -5, 0, 5),
+        ]
+        for x in (-1, 1):
+            for y in (-1, 1):
+                segments.extend([
+                    (x * 8, y * 8, x * 4, y * 8),
+                    (x * 8, y * 8, x * 8, y * 4),
+                ])
+        painter.setPen(QPen(QColor("#ff0000"), 3))
+        painter.drawEllipse(QPointF(0, 0), 28, 28)
+        painter.setPen(QPen(QColor("#ff0000"), 1.5))
+        for x1, y1, x2, y2 in segments:
+            painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+        painter.restore()
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -1077,6 +1020,7 @@ class ImagePreview(QWidget):
             painter.drawLine(x, canvas.top(), x, canvas.bottom())
             painter.drawLine(canvas.left(), y, canvas.right(), y)
 
+        self._draw_tip_position_marker(painter, canvas)
         for index, overlay in enumerate(self.overlays):
             self._draw_overlay(painter, overlay, index == self.selected_overlay)
         if self.drawing_overlay is not None:
@@ -1129,7 +1073,8 @@ class ImagePreview(QWidget):
             self.update()
 
     def mousePressEvent(self, event):
-        if not self.overlay_editing_enabled:
+        reference_only = not self.overlay_editing_enabled and self.reference_editing_enabled
+        if not self.overlay_editing_enabled and not reference_only:
             return
         if event.button() != Qt.LeftButton or not self._canvas_rect().contains(event.position()):
             return
@@ -1138,7 +1083,7 @@ class ImagePreview(QWidget):
             self.delete_selected_overlay()
             return
 
-        index, mode = self._hit_test(event.position())
+        index, mode = self._hit_test(event.position(), reference_only=reference_only)
         if index is not None:
             self.selected_overlay = index
             if self.active_tool == "paint":
@@ -1152,12 +1097,17 @@ class ImagePreview(QWidget):
             self.update()
             return
 
+        if reference_only:
+            self.selected_overlay = None
+            self.update()
+            return
+
         phys = self._screen_to_phys(event.position())
         if self.active_tool == "point":
             self.overlays.append({"type": "point", "points": [phys]})
             self.selected_overlay = len(self.overlays) - 1
             self.update()
-        elif self.active_tool in ("line", "rectangle", "ellipse"):
+        elif self.active_tool in ("line", "rectangle", "ellipse", "scan_region"):
             self.drawing_overlay = {
                 "type": self.active_tool,
                 "points": [phys, QPointF(phys)],
@@ -1169,16 +1119,38 @@ class ImagePreview(QWidget):
 
         if self.drawing_overlay is not None:
             points = self.drawing_overlay["points"]
-            if self._point_distance(self._phys_to_screen(points[0]), self._phys_to_screen(points[1])) > 4:
+            is_scan_region = self.drawing_overlay["type"] == "scan_region"
+            valid_region = not is_scan_region or all(self._area_size(self.drawing_overlay))
+            if valid_region and self._point_distance(self._phys_to_screen(points[0]), self._phys_to_screen(points[1])) > 4:
                 self._initialize_overlay_spacing(self.drawing_overlay)
                 self.overlays.append(self.drawing_overlay)
                 self.selected_overlay = len(self.overlays) - 1
+                if is_scan_region:
+                    self._emit_scan_region(self.drawing_overlay)
             self.drawing_overlay = None
+        elif self.drag_mode is not None and self.selected_overlay is not None:
+            overlay = self.overlays[self.selected_overlay]
+            if overlay["type"] == "scan_region" and overlay["points"] != self.drag_original:
+                if all(self._area_size(overlay)):
+                    self._emit_scan_region(overlay)
+                else:
+                    overlay["points"] = self.drag_original
 
         self.drag_mode = None
         self.drag_anchor = None
         self.drag_original = None
         self.update()
+
+    def _emit_scan_region(self, overlay):
+        left, right, bottom, top = self._normalized_rect(overlay)
+        parameters = replace(
+            self.parameters,
+            scanner_position_x=(left + right) / 2.0,
+            scanner_position_y=(bottom + top) / 2.0,
+            scan_area_x=right - left,
+            scan_area_y=top - bottom,
+        )
+        self.scan_region_selected.emit(parameters)
 
     def mouseDoubleClickEvent(self, event):
         if not self.overlay_editing_enabled:
@@ -1196,7 +1168,7 @@ class ImagePreview(QWidget):
         self.drawing_overlay = None
         self.update()
 
-        if overlay["type"] == "point":
+        if overlay["type"] in ("point", "scan_region"):
             return
         self._show_spacing_dialog(overlay, event.globalPosition())
 
@@ -1206,7 +1178,7 @@ class ImagePreview(QWidget):
         if self.selected_overlay is None:
             return
         overlay = self.overlays[self.selected_overlay]
-        if overlay["type"] == "point":
+        if overlay["type"] in ("point", "scan_region"):
             return
 
         step = 1 if event.angleDelta().y() > 0 else -1
@@ -1270,12 +1242,16 @@ class ParameterPanel(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setLocale(QLocale.c())
         self._updating = False
         self._lock_syncing = False
-        self.parameters = StepScanParameters()
+        self.overview_map_parameters = WhiteLightScanParameters()
+        self.reference_area_parameters = BasicScanParameters()
+        self.step_scan_parameters = StepScanParameters()
         self._build_ui()
         self._load_parameters()
         self._connect_signals()
+        self.parameters = self.current_parameters()
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -1283,7 +1259,7 @@ class ParameterPanel(QWidget):
         layout.setSpacing(10)
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_afm_tab(), "AFM")
+        self.tabs.addTab(self._build_afm_tab(), "Overview Map")
         self.tabs.addTab(self._build_rapid_scan_tab(), "Rapid Scan")
         self.tabs.addTab(self._build_step_scan_tab(), "Step Scan")
         self.tabs.currentChanged.connect(self._emit_active_tab)
@@ -1295,7 +1271,7 @@ class ParameterPanel(QWidget):
         layout.setContentsMargins(0, 10, 0, 0)
         layout.setSpacing(10)
         layout.addWidget(self._build_scan_group())
-        layout.addWidget(self._build_drift_group())
+        layout.addWidget(self._build_area_select_group())
         layout.addStretch(1)
         return tab
 
@@ -1314,6 +1290,7 @@ class ParameterPanel(QWidget):
         layout.setContentsMargins(0, 10, 0, 0)
         layout.setSpacing(10)
         layout.addWidget(self._build_rapid_scan_group())
+        layout.addWidget(self._build_rapid_drift_group())
         layout.addStretch(1)
         return tab
 
@@ -1365,6 +1342,12 @@ class ParameterPanel(QWidget):
         form.addRow("Integration time", self._unit_widget(self.integration_time_combo, "ms"))
         form.addRow("Rotation", self._unit_widget(self.rotation, "deg"))
 
+        self.mirror_position = self._float_spin(0.0, 800.0, decimals=2)
+        form.addRow("Mirror position", self._unit_widget(self.mirror_position, "um"))
+
+        self.scan_start_button = QPushButton("Start")
+        form.addRow(self.scan_start_button)
+
         return group
 
     def _build_sequence_group(self):
@@ -1379,8 +1362,8 @@ class ParameterPanel(QWidget):
 
         form.addRow("IFG start position", self.ifg_start_pos)
         form.addRow("IFG end position", self.ifg_end_pos)
-        form.addRow("Number of scans", self.num_scans)
-        form.addRow("Restart IFG start", self.restart_ifg_start_pos)
+        form.addRow("Number of steps", self.num_scans)
+        form.addRow("Restart IFG from", self.restart_ifg_start_pos)
         form.addRow("Restart IFG end", self.restart_ifg_end_pos)
 
         return group
@@ -1438,24 +1421,69 @@ class ParameterPanel(QWidget):
             "Integration Time (per Pixel)",
             self._unit_widget(self.rapid_integration_time, "ms"),
         )
+        self.rapid_drift_enabled = QCheckBox("")
+        form.addRow("Drift correction", self.rapid_drift_enabled)
 
         return group
 
-    def _build_drift_group(self):
-        group = QGroupBox("Drift correction")
+    def _build_rapid_drift_group(self):
+        group = QGroupBox("Drift correction parameters")
         form = QFormLayout(group)
 
-        self.drift_image = QComboBox()
-        self.drift_image.setEditable(False)
-        self.drift_image.setFixedWidth(88)
-        self.drift_image.addItems(
-            [
-                "M1A",
-                "M1P",
-                "Z",
-            ]
+        self.number_of_repeats = self._int_spin(1, 1000000)
+        self.number_of_repeats.setFixedWidth(int(INPUT_WIDTH * 0.8))
+        self.number_of_repeats.setValue(1)
+
+        form.addRow(
+            "Repeats per point",
+            self._unit_widget(self.number_of_repeats, "repeats"),
         )
-        form.addRow("Drift image", self.drift_image)
+        return group
+
+    def _build_area_select_group(self):
+        group = QGroupBox("Drift reference")
+        form = QFormLayout(group)
+
+        self.drift_reference_area = QToolButton()
+        self.drift_reference_area.setToolTip("Select reference area")
+        self.drift_reference_area.setAccessibleName("Select reference area")
+        self.drift_reference_area.setCheckable(True)
+        self.drift_reference_area.setIconSize(QPixmap(28, 28).size())
+        self.drift_reference_area.setFixedSize(42, 42)
+        self.drift_reference_image = QComboBox()
+        self.drift_reference_image.setEditable(False)
+        self.drift_reference_image.setFixedWidth(88)
+        self.drift_reference_image.addItems(["M1A", "M1P", "Z"])
+        self.drift_reference_position_x = self._float_spin(0.0, 100.0, decimals=4)
+        self.drift_reference_position_y = self._float_spin(0.0, 100.0, decimals=4)
+        self.drift_reference_scan_area_x = self._float_spin(0.0, 100.0, decimals=4)
+        self.drift_reference_scan_area_y = self._float_spin(0.0, 100.0, decimals=4)
+        self.drift_reference_position_lock = QToolButton()
+        self.drift_reference_scan_area_lock = QToolButton()
+        self.drift_reference_pixel_area_x = self._int_spin(0, 1000)
+        self.drift_reference_pixel_area_y = self._int_spin(0, 1000)
+        self.drift_reference_integration_time = self._integration_time_combo()
+        self.drift_reference_rotation = self._float_spin(0.0, 360.0, decimals=1)
+
+        fields = [
+            ("Reference area", self.drift_reference_area),
+            ("Drift image", self.drift_reference_image),
+            ("Scanner position", self._pair_widget(
+                self.drift_reference_position_x, self.drift_reference_position_y, "um",
+                lock_button=self.drift_reference_position_lock,
+            )),
+            ("Scan area", self._pair_widget(
+                self.drift_reference_scan_area_x, self.drift_reference_scan_area_y, "um",
+                lock_button=self.drift_reference_scan_area_lock,
+            )),
+            ("Pixel area", self._pair_widget(
+                self.drift_reference_pixel_area_x, self.drift_reference_pixel_area_y, "px"
+            )),
+            ("Integration time", self._unit_widget(self.drift_reference_integration_time, "ms")),
+            ("Rotation", self._unit_widget(self.drift_reference_rotation, "deg")),
+        ]
+        for label, field in fields:
+            form.addRow(label, field)
 
         return group
 
@@ -1473,6 +1501,7 @@ class ParameterPanel(QWidget):
 
     def _float_spin(self, minimum, maximum, decimals=3):
         spin = QDoubleSpinBox()
+        spin.setObjectName("parameterSpinBox")
         spin.setRange(minimum, maximum)
         spin.setDecimals(decimals)
         spin.setSingleStep(0.1)
@@ -1483,6 +1512,7 @@ class ParameterPanel(QWidget):
 
     def _int_spin(self, minimum, maximum):
         spin = QSpinBox()
+        spin.setObjectName("parameterSpinBox")
         spin.setRange(minimum, maximum)
         spin.setFixedWidth(INPUT_WIDTH)
         spin.setKeyboardTracking(False)
@@ -1571,7 +1601,7 @@ class ParameterPanel(QWidget):
         if locked:
             self._sync_pair_value(first, second, lock_button)
 
-    def _pair_widget(self, first, second, unit, adjuster=True):
+    def _pair_widget(self, first, second, unit, adjuster=True, lock_button=None):
         widget = QWidget()
         layout = QHBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -1579,7 +1609,8 @@ class ParameterPanel(QWidget):
         separator = QLabel("x")
         separator.setAlignment(Qt.AlignCenter)
 
-        lock_button = QToolButton()
+        if lock_button is None:
+            lock_button = QToolButton()
         lock_button.setCheckable(True)
         lock_button.setIcon(self._lock_icon(False))
         lock_button.setIconSize(QPixmap(22, 22).size())
@@ -1618,58 +1649,97 @@ class ParameterPanel(QWidget):
 
     def _load_parameters(self):
         self._updating = True
-        self.purge_delay.setValue(self.parameters.purge_delay)
-        self.scanner_position_x.setValue(self.parameters.scanner_position_x)
-        self.scanner_position_y.setValue(self.parameters.scanner_position_y)
-        self.scan_area_x.setValue(self.parameters.scan_area_x)
-        self.scan_area_y.setValue(self.parameters.scan_area_y)
-        self.pixel_area_x.setValue(self.parameters.pixel_area_x)
-        self.pixel_area_y.setValue(self.parameters.pixel_area_y)
+        overview = self.overview_map_parameters
+        reference = self.reference_area_parameters
+        step = self.step_scan_parameters
+        self.purge_delay.setValue(step.purge_delay)
+        self.scanner_position_x.setValue(overview.scanner_position_x)
+        self.scanner_position_y.setValue(overview.scanner_position_y)
+        self.scan_area_x.setValue(overview.scan_area_x)
+        self.scan_area_y.setValue(overview.scan_area_y)
+        self.pixel_area_x.setValue(overview.pixel_area_x)
+        self.pixel_area_y.setValue(overview.pixel_area_y)
 
         items = [self.integration_time_combo.itemText(i) for i in range(self.integration_time_combo.count())]
 
         closest_index = min(
             range(len(items)),
-            key=lambda i: abs(float(items[i]) - self.parameters.integration_time)
+            key=lambda i: abs(float(items[i]) - overview.integration_time)
         )
 
         self.integration_time_combo.setCurrentIndex(closest_index)
+        reference_index = min(
+            range(len(items)),
+            key=lambda i: abs(float(items[i]) - reference.integration_time)
+        )
+        self.drift_reference_integration_time.setCurrentIndex(reference_index)
+        overview.integration_time = float(self.integration_time_combo.currentText())
+        reference.integration_time = float(self.drift_reference_integration_time.currentText())
 
-        self.rotation.setValue(self.parameters.rotation)
-        self.ifg_start_pos.setValue(self.parameters.ifg_start_pos)
-        self.ifg_end_pos.setValue(self.parameters.ifg_end_pos)
-        self.num_scans.setValue(self.parameters.num_scans)
-        self.restart_ifg_start_pos.setValue(self.parameters.restart_ifg_start_pos)
-        self.restart_ifg_end_pos.setValue(self.parameters.restart_ifg_end_pos)
-        self.drift_image.setCurrentText(self.parameters.drift_image)
+        self.rotation.setValue(overview.rotation)
+        self.mirror_position.setValue(overview.mirror_position)
+        self.drift_reference_position_x.setValue(reference.scanner_position_x)
+        self.drift_reference_position_y.setValue(reference.scanner_position_y)
+        self.drift_reference_scan_area_x.setValue(reference.scan_area_x)
+        self.drift_reference_scan_area_y.setValue(reference.scan_area_y)
+        self.drift_reference_pixel_area_x.setValue(reference.pixel_area_x)
+        self.drift_reference_pixel_area_y.setValue(reference.pixel_area_y)
+        self.drift_reference_rotation.setValue(reference.rotation)
+        self.ifg_start_pos.setValue(step.ifg_start_pos)
+        self.ifg_end_pos.setValue(step.ifg_end_pos)
+        self.num_scans.setValue(step.num_scans)
+        self.restart_ifg_start_pos.setValue(step.restart_ifg_start_pos)
+        self.restart_ifg_end_pos.setValue(step.restart_ifg_end_pos)
         self._updating = False
 
     def _connect_signals(self):
+        overview = self.overview_map_parameters
+        reference = self.reference_area_parameters
+        step = self.step_scan_parameters
         controls = [
-            self.purge_delay,
-            self.scanner_position_x,
-            self.scanner_position_y,
-            self.scan_area_x,
-            self.scan_area_y,
-            self.pixel_area_x,
-            self.pixel_area_y,
-            self.integration_time_combo,
-            self.rotation,
-            self.ifg_start_pos,
-            self.ifg_end_pos,
-            self.num_scans,
-            self.restart_ifg_start_pos,
-            self.restart_ifg_end_pos,
+            (self.scanner_position_x, overview, "scanner_position_x", True),
+            (self.scanner_position_y, overview, "scanner_position_y", True),
+            (self.scan_area_x, overview, "scan_area_x", True),
+            (self.scan_area_y, overview, "scan_area_y", True),
+            (self.pixel_area_x, overview, "pixel_area_x", True),
+            (self.pixel_area_y, overview, "pixel_area_y", True),
+            (self.integration_time_combo, overview, "integration_time", True),
+            (self.rotation, overview, "rotation", True),
+            (self.mirror_position, overview, "mirror_position", True),
+            (self.drift_reference_position_x, reference, "scanner_position_x", False),
+            (self.drift_reference_position_y, reference, "scanner_position_y", False),
+            (self.drift_reference_scan_area_x, reference, "scan_area_x", False),
+            (self.drift_reference_scan_area_y, reference, "scan_area_y", False),
+            (self.drift_reference_pixel_area_x, reference, "pixel_area_x", False),
+            (self.drift_reference_pixel_area_y, reference, "pixel_area_y", False),
+            (self.drift_reference_integration_time, reference, "integration_time", False),
+            (self.drift_reference_rotation, reference, "rotation", False),
+            (self.purge_delay, step, "purge_delay", True),
+            (self.ifg_start_pos, step, "ifg_start_pos", True),
+            (self.ifg_end_pos, step, "ifg_end_pos", True),
+            (self.num_scans, step, "num_scans", True),
+            (self.restart_ifg_start_pos, step, "restart_ifg_start_pos", True),
+            (self.restart_ifg_end_pos, step, "restart_ifg_end_pos", True),
         ]
 
-        for control in controls:
-            if isinstance(control, (QDoubleSpinBox, QDoubleSpinBox)):
-                control.valueChanged.connect(self._emit_parameters)
-
+        for control, parameters, name, update_preview in controls:
+            if isinstance(control, (QSpinBox, QDoubleSpinBox)):
+                control.valueChanged.connect(
+                    lambda value, parameters=parameters, name=name, update_preview=update_preview:
+                    self._parameter_changed(parameters, name, value, update_preview)
+                )
             elif isinstance(control, NoPopUpQComboBox):
-                control.currentIndexChanged.connect(self._emit_parameters)
+                control.currentTextChanged.connect(
+                    lambda text, parameters=parameters, name=name, update_preview=update_preview:
+                    self._parameter_changed(parameters, name, float(text), update_preview)
+                )
 
-        self.drift_image.currentTextChanged.connect(self._emit_parameters)
+    def _parameter_changed(self, parameters, name, value, update_preview):
+        if self._updating:
+            return
+        setattr(parameters, name, value)
+        if update_preview:
+            self._emit_parameters()
 
     def _emit_parameters(self):
         if self._updating:
@@ -1678,28 +1748,25 @@ class ParameterPanel(QWidget):
         self.parameters_changed.emit(self.parameters)
 
     def current_parameters(self):
-        return StepScanParameters(
-            purge_delay=self.purge_delay.value(),
-            scanner_position_x=self.scanner_position_x.value(),
-            scanner_position_y=self.scanner_position_y.value(),
-            scan_area_x=self.scan_area_x.value(),
-            scan_area_y=self.scan_area_y.value(),
-            pixel_area_x=self.pixel_area_x.value(),
-            pixel_area_y=self.pixel_area_y.value(),
-            integration_time=float(self.integration_time_combo.currentText()),
-            rotation=self.rotation.value(),
-            ifg_start_pos=self.ifg_start_pos.value(),
-            ifg_end_pos=self.ifg_end_pos.value(),
-            num_scans=self.num_scans.value(),
-            restart_ifg_start_pos=self.restart_ifg_start_pos.value(),
-            restart_ifg_end_pos=self.restart_ifg_end_pos.value(),
-            drift_image=self.drift_image.currentText().strip() or "M1A",
+        overview = self.overview_map_parameters
+        return replace(
+            self.step_scan_parameters,
+            scanner_position_x=overview.scanner_position_x,
+            scanner_position_y=overview.scanner_position_y,
+            scan_area_x=overview.scan_area_x,
+            scan_area_y=overview.scan_area_y,
+            pixel_area_x=overview.pixel_area_x,
+            pixel_area_y=overview.pixel_area_y,
+            integration_time=overview.integration_time,
+            rotation=overview.rotation,
+            mirror_position=overview.mirror_position,
         )
 
 
 class StepScanGui(QMainWindow):
     def __init__(self):
         super().__init__()
+        self.setLocale(QLocale.c())
         self.setWindowTitle("Step Scan GUI")
         self.resize(1180, 760)
         self.accent_name = "Hot Pink"
@@ -1717,6 +1784,8 @@ class StepScanGui(QMainWindow):
         self._disconnect_worker = None
         self._measurement_thread = None
         self._measurement_worker = None
+        self._measurement_label = "Measure Single"
+        self._image_channels = {}
         self.overlay_tool_buttons = {}
         self._build_menu()
         self._build_ui()
@@ -1754,9 +1823,23 @@ class StepScanGui(QMainWindow):
 
     def _build_ui(self):
         self.parameter_panel = ParameterPanel()
+        self.parameter_panel.scan_start_button.clicked.connect(self.start_overview_map)
+        self.overview_map_parameters = self.parameter_panel.overview_map_parameters
+        self.reference_area_parameters = self.parameter_panel.reference_area_parameters
+        self.step_scan_parameters = self.parameter_panel.step_scan_parameters
+        self._updating_reference_area = False
         self.image_preview = ImagePreview()
         self.parameter_panel.parameters_changed.connect(self.image_preview.set_parameters)
         self.parameter_panel.active_tab_changed.connect(self._update_overlay_tools_state)
+        self.image_preview.scan_region_selected.connect(self._reference_area_selected)
+        self.image_preview.set_tip_marker_scale(0.5)
+        for control in (
+            self.parameter_panel.drift_reference_position_x,
+            self.parameter_panel.drift_reference_position_y,
+            self.parameter_panel.drift_reference_scan_area_x,
+            self.parameter_panel.drift_reference_scan_area_y,
+        ):
+            control.valueChanged.connect(self._reference_controls_changed)
 
         controls = self._build_action_bar()
 
@@ -1775,16 +1858,29 @@ class StepScanGui(QMainWindow):
         separator.setFrameShape(QFrame.VLine)
         separator.setFrameShadow(QFrame.Sunken)
 
-        overlay_toolbar = self._build_overlay_toolbar()
-        self.overlay_toolbar = overlay_toolbar
+        self.overlay_toolbar = self._build_overlay_toolbar()
+
+        image_panel = QWidget()
+        image_layout = QVBoxLayout(image_panel)
+        image_layout.setContentsMargins(0, 0, 0, 0)
+        channel_layout = QHBoxLayout()
+        channel_layout.addStretch(1)
+        channel_layout.addWidget(QLabel("Channel"))
+        self.image_channel_selector = QComboBox()
+        self.image_channel_selector.addItems(["Z", "M1A", "M1P", "O2A"])
+        self.image_channel_selector.currentTextChanged.connect(self._display_image_channel)
+        channel_layout.addWidget(self.image_channel_selector)
+        channel_layout.addStretch(1)
+        image_layout.addWidget(self.image_preview, 1)
+        image_layout.addLayout(channel_layout)
 
         main_layout = QGridLayout()
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
         main_layout.addWidget(left_panel, 0, 0)
         main_layout.addWidget(separator, 0, 1)
-        main_layout.addWidget(self.image_preview, 0, 2)
-        main_layout.addWidget(overlay_toolbar, 0, 3)
+        main_layout.addWidget(image_panel, 0, 2)
+        main_layout.addWidget(self.overlay_toolbar, 0, 3)
         main_layout.setColumnMinimumWidth(0, 360)
         main_layout.setColumnMinimumWidth(3, 58)
         main_layout.setColumnStretch(0, 0)
@@ -1799,6 +1895,51 @@ class StepScanGui(QMainWindow):
         self.image_preview.mouse_position_changed.connect(self.position_status.setText)
         self.image_preview.set_parameters(self.parameter_panel.current_parameters())
         self._update_overlay_tools_state(self.parameter_panel.active_tab_name())
+
+    def _reference_area_selected(self, parameters):
+        panel = self.parameter_panel
+        values = (
+            (panel.drift_reference_position_x, parameters.scanner_position_x),
+            (panel.drift_reference_position_y, parameters.scanner_position_y),
+            (panel.drift_reference_scan_area_x, parameters.scan_area_x),
+            (panel.drift_reference_scan_area_y, parameters.scan_area_y),
+        )
+        if any(value < control.minimum() or value > control.maximum() for control, value in values):
+            self.statusBar().showMessage("Reference area is outside the permitted control range.", 5000)
+            self.image_preview.reject_reference_area()
+            return
+        if any(float(f"{value:.{control.decimals()}f}") == 0 for control, value in values[2:]):
+            self.statusBar().showMessage("Reference area is too small for the control precision.", 5000)
+            self.image_preview.reject_reference_area()
+            return
+
+        self._updating_reference_area = True
+        try:
+            for lock, pair in (
+                (panel.drift_reference_position_lock, values[:2]),
+                (panel.drift_reference_scan_area_lock, values[2:]),
+            ):
+                rounded = [float(f"{value:.{control.decimals()}f}") for control, value in pair]
+                if lock.isChecked() and rounded[0] != rounded[1]:
+                    lock.click()
+
+            for control, value in values:
+                control.setValue(value)
+        finally:
+            self._updating_reference_area = False
+        preview = self.image_preview
+        newly_drawn = (
+            preview.drawing_overlay is not None
+            and preview.selected_overlay is not None
+            and preview.overlays[preview.selected_overlay] is preview.drawing_overlay
+        )
+        preview.accept_reference_area(panel.reference_area_parameters)
+        if newly_drawn:
+            self._update_overlay_tools_state(panel.active_tab_name())
+
+    def _reference_controls_changed(self):
+        if not self._updating_reference_area:
+            self.image_preview.set_reference_area(self.reference_area_parameters)
 
     def _build_overlay_toolbar(self):
         panel = QFrame()
@@ -1835,16 +1976,25 @@ class StepScanGui(QMainWindow):
             if tool == "point":
                 button.setChecked(True)
 
+        reference_button = self.parameter_panel.drift_reference_area
+        reference_button.setIcon(self._overlay_tool_icon("scan_region"))
+        reference_button.clicked.connect(self._activate_reference_area)
+        self.overlay_button_group.addButton(reference_button)
         layout.addStretch(1)
         return panel
+
+    def _activate_reference_area(self):
+        self.image_preview.set_active_tool("scan_region")
+        self.image_preview.set_overlay_editing_enabled(True)
 
     def _update_overlay_tools_state(self, tab_name):
         enabled = tab_name == "Rapid Scan"
         if hasattr(self, "overlay_toolbar"):
             self.overlay_toolbar.setEnabled(enabled)
+        self.image_preview.reference_editing_enabled = tab_name == "Overview Map"
         self.image_preview.set_overlay_editing_enabled(enabled)
-        if not enabled:
-            self.image_preview.set_active_tool("point")
+        self.image_preview.set_active_tool("point")
+        self.overlay_tool_buttons["point"].setChecked(True)
 
     def _set_accent(self, name):
         self.accent_name = name
@@ -1866,6 +2016,9 @@ class StepScanGui(QMainWindow):
 
         for tool, button in self.overlay_tool_buttons.items():
             button.setIcon(self._overlay_tool_icon(tool))
+        self.parameter_panel.drift_reference_area.setIcon(
+            self._overlay_tool_icon("scan_region")
+        )
 
     def _color_swatch_icon(self, color):
         pixmap = QPixmap(18, 18)
@@ -1901,6 +2054,10 @@ class StepScanGui(QMainWindow):
             for x in (9, 14, 19):
                 for y in (10, 14, 18):
                     painter.drawEllipse(QPointF(x, y), 1.8, 1.8)
+        elif tool == "scan_region":
+            painter.drawRect(QRectF(5, 6, 18, 16))
+            painter.drawLine(QPointF(11, 14), QPointF(17, 14))
+            painter.drawLine(QPointF(14, 11), QPointF(14, 17))
         elif tool == "ellipse":
             painter.drawEllipse(QRectF(5, 7, 18, 14))
             painter.setBrush(QColor("#f97316"))
@@ -2020,21 +2177,32 @@ class StepScanGui(QMainWindow):
         return box
 
     def get_image(self):
+        self._start_measurement(self.parameter_panel.current_parameters())
+
+    def start_overview_map(self):
+        self._start_measurement(replace(self.overview_map_parameters), overview=True)
+
+    def _start_measurement(self, parameters, *, overview=False):
+        label = "Overview Map" if overview else "Measure Single"
         if not self.connected:
             self.status_field_4.setText("Connect first")
-            QMessageBox.warning(self, "Measure Single", "Connect to the instrument first.")
+            QMessageBox.warning(self, label, "Connect to the instrument first.")
+            return
+        if self._disconnect_thread is not None:
+            self.status_field_4.setText("Disconnect in progress")
             return
         if self._measurement_thread is not None:
             self.status_field_4.setText("Measurement in progress")
             return
 
-        parameters = self.parameter_panel.current_parameters()
+        self._measurement_label = label
         self.status_field_2.setText(
             f"Measuring: {parameters.pixel_area_x} x {parameters.pixel_area_y} px"
         )
         self.status_field_3.setText(f"{parameters.integration_time:.1f} ms/px")
-        self.status_field_4.setText("Measure Single running")
+        self.status_field_4.setText(f"{label} running")
         self.get_image_button.setEnabled(False)
+        self.parameter_panel.scan_start_button.setEnabled(False)
         self.start_sequence_button.setEnabled(False)
         self.connect_action.setEnabled(False)
         self.disconnect_action.setEnabled(False)
@@ -2046,6 +2214,7 @@ class StepScanGui(QMainWindow):
             self.context,
             self.approach_sample,
             parameters,
+            overview=overview,
         )
         self._measurement_worker.moveToThread(self._measurement_thread)
         self._measurement_thread.started.connect(self._measurement_worker.run)
@@ -2053,34 +2222,67 @@ class StepScanGui(QMainWindow):
         self._measurement_worker.failed.connect(self._single_measurement_failed)
         self._measurement_worker.finished.connect(self._measurement_thread.quit)
         self._measurement_worker.finished.connect(self._measurement_worker.deleteLater)
-        self._measurement_thread.finished.connect(self._measurement_thread.deleteLater)
         self._measurement_thread.finished.connect(self._single_measurement_finished)
+        self._measurement_thread.finished.connect(self._measurement_thread.deleteLater)
         self._measurement_thread.start()
 
-    @Slot(object, str, float)
-    def _single_measurement_succeeded(self, image_data, channel, elapsed_seconds):
+    @Slot(object, float)
+    def _single_measurement_succeeded(self, image_data, elapsed_seconds):
         try:
-            self.image_preview.set_image_data(image_data, channel)
+            if not image_data:
+                raise ValueError("Scan finished, but no data was returned.")
+            selected_channel = self.image_channel_selector.currentText()
+            channel = (
+                selected_channel if selected_channel in image_data else next(iter(image_data))
+            )
+            self.image_preview.set_image_data(image_data[channel], channel)
         except Exception as error:
             self.status_field_4.setText("Preview failed")
             QMessageBox.warning(self, "Preview failed", str(error))
             return
+        self._image_channels = image_data
+        self.image_channel_selector.blockSignals(True)
+        self.image_channel_selector.clear()
+        self.image_channel_selector.addItems(list(image_data))
+        self.image_channel_selector.setCurrentText(channel)
+        self.image_channel_selector.blockSignals(False)
+        self.image_channel_selector.setEnabled(True)
         self.status_field_2.setText(
             f"Measured: {channel}"
         )
         self.status_field_3.setText(f"{elapsed_seconds / 60.0:.1f} min")
-        self.status_field_4.setText("Measure Single complete")
+        if selected_channel and selected_channel != channel:
+            self.status_field_4.setText(f"{selected_channel} unavailable; showing {channel}")
+        else:
+            self.status_field_4.setText(f"{self._measurement_label} complete")
+
+    @Slot(str)
+    def _display_image_channel(self, channel):
+        if not channel or not self._image_channels:
+            return
+        try:
+            self.image_preview.set_image_data(self._image_channels[channel], channel)
+        except Exception as error:
+            self.image_channel_selector.blockSignals(True)
+            self.image_channel_selector.setCurrentText(self.image_preview.image_channel)
+            self.image_channel_selector.blockSignals(False)
+            self.status_field_4.setText("Preview failed")
+            QMessageBox.warning(self, "Preview failed", str(error))
+            return
+        self.status_field_2.setText(f"Measured: {channel}")
 
     @Slot(str)
     def _single_measurement_failed(self, message):
-        self.status_field_4.setText("Measure Single failed")
-        QMessageBox.critical(self, "Measure Single failed", message)
+        self.status_field_4.setText(f"{self._measurement_label} failed")
+        QMessageBox.critical(self, f"{self._measurement_label} failed", message)
 
     @Slot()
     def _single_measurement_finished(self):
+        self._measurement_thread.wait()
         self._measurement_thread = None
         self._measurement_worker = None
         self.get_image_button.setEnabled(True)
+        self.parameter_panel.scan_start_button.setEnabled(True)
         self.start_sequence_button.setEnabled(True)
         self.connect_action.setEnabled(not self.connected)
         self.disconnect_action.setEnabled(self.connected)
@@ -2104,7 +2306,6 @@ class StepScanGui(QMainWindow):
             HOST,
             FINGERPRINT,
             PATH_TO_DLL,
-            CONTACT_TA_PERCENTAGE,
         )
         self._connection_worker.moveToThread(self._connection_thread)
         self._connection_thread.started.connect(self._connection_worker.run)

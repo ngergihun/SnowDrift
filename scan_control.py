@@ -1,0 +1,445 @@
+import asyncio
+import os
+import sys
+from threading import Event
+from time import monotonic, sleep
+
+import numpy as np
+
+
+def _import_nea_tools():
+    try:
+        import nea_tools
+    except TypeError as error:
+        if "'type' object is not subscriptable" not in str(error):
+            raise
+        _load_nea_tools_connect_with_postponed_annotations()
+        import nea_tools
+    return nea_tools
+
+
+def _load_nea_tools_connect_with_postponed_annotations():
+    import __future__
+    import importlib.machinery
+    import importlib.util
+    import site
+    import types
+
+    for module_name in list(sys.modules):
+        if module_name == "nea_tools" or module_name.startswith("nea_tools."):
+            del sys.modules[module_name]
+
+    connect_path = _find_nea_tools_connect_path(site)
+    loader = importlib.machinery.SourceFileLoader(
+        "nea_tools.utils.connect", connect_path
+    )
+    spec = importlib.util.spec_from_loader(
+        "nea_tools.utils.connect", loader, origin=connect_path
+    )
+    module = types.ModuleType("nea_tools.utils.connect")
+    module.__file__ = connect_path
+    module.__loader__ = loader
+    module.__package__ = "nea_tools.utils"
+    module.__spec__ = spec
+
+    with open(connect_path, encoding="utf-8") as source_file:
+        source = source_file.read()
+    code = compile(
+        source, connect_path, "exec",
+        flags=__future__.annotations.compiler_flag,
+        dont_inherit=True,
+    )
+    sys.modules["nea_tools.utils.connect"] = module
+    exec(code, module.__dict__)
+
+
+def _find_nea_tools_connect_path(site_module):
+    search_roots = []
+    try:
+        search_roots.extend(site_module.getsitepackages())
+    except AttributeError:
+        pass
+    try:
+        search_roots.append(site_module.getusersitepackages())
+    except AttributeError:
+        pass
+    search_roots.extend(sys.path)
+
+    for root in search_roots:
+        if not root:
+            continue
+        candidate = os.path.join(root, "nea_tools", "utils", "connect.py")
+        if os.path.isfile(candidate):
+            return candidate
+    raise ModuleNotFoundError("Could not find nea_tools.utils.connect")
+
+class neaSNOM():
+    def __init__(self, path_to_dll, fingerprint, host="nea-server"):
+        self.name = None
+        self.connected = False
+        self.context = None
+        self.nea = None
+        self.path_to_dll = path_to_dll
+        self.fingerprint = fingerprint
+        self.host = host
+        self.approach_sample = None
+        self.depart_sample = None
+        self.scan = None
+        self._nea_tools = None
+
+    def connect_to_sensor(self, path_to_dll=None, fingerprint=None, host=None):
+        if self.connected:
+            raise RuntimeError("Instrument is already connected.")
+        neaspec = sys.modules.get("neaspec")
+        if neaspec is not None and getattr(neaspec, "context", None) is not None:
+            raise ConnectionError("An SDK connection is already active in this process.")
+        if path_to_dll is not None:
+            self.path_to_dll = path_to_dll
+        if fingerprint is not None:
+            self.fingerprint = fingerprint
+        if host is not None:
+            self.host = host
+
+        import nest_asyncio
+
+        nea_tools = _import_nea_tools()
+        owns_loop = False
+        try:
+            loop = asyncio.get_event_loop()
+        except RuntimeError:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            owns_loop = True
+        try:
+            nest_asyncio.apply(loop)
+            context = loop.run_until_complete(
+                nea_tools.connect(self.host, self.fingerprint, self.path_to_dll)
+            )
+        finally:
+            if owns_loop:
+                asyncio.set_event_loop(None)
+                loop.close()
+
+        try:
+            if context is None:
+                raise ConnectionError("The SDK did not return a microscope context.")
+            for name, module in list(sys.modules.items()):
+                if name == "nea_tools" or name.startswith("nea_tools."):
+                    previous_context = vars(module).get("context") if module else None
+                    if previous_context is not None and previous_context is not context:
+                        raise ConnectionError(
+                            f"{name} still references an earlier SDK connection. "
+                            "Restart the application before reconnecting."
+                        )
+            import Nea.Client.SharedDefinitions as nea
+            from nea_tools.logic import approach_sample, depart_sample, scan
+        except Exception:
+            nea_tools.disconnect()
+            raise
+
+        self.context = context
+        self.nea = nea
+        self.approach_sample = approach_sample
+        self.depart_sample = depart_sample
+        self.scan = scan
+        self._nea_tools = nea_tools
+        self.connected = True
+        print('\nConnected to SNOM.')
+        return True
+
+    def close(self, *, depart=False):
+        if self.connected:
+            if depart:
+                self.depart_sample()
+            print('\nDisconnecting from neaServer!')
+            self._nea_tools.disconnect()
+            self.connected = False
+            self.context = None
+            self.nea = None
+            self.approach_sample = None
+            self.depart_sample = None
+            self.scan = None
+            self._nea_tools = None
+        else:
+            print("SNOM was not connected!")
+
+    def scan_whitelight_customclass(self,mirror_pos, **params): # scan whitelight
+
+        with CustomWhiteLightScan(self,mirror_pos=mirror_pos, **params) as wl_scan:
+            wl_scan.scan()
+            wl_scan.wait_for_scan()
+            sleep(0.5)
+            data = wl_scan.data
+
+        return data
+
+class CustomWhiteLightScan:
+    '''Provides general methods for starting, pausing and cancelling Scans.
+    Custom Parameters can be added to specify the scan. Otherwise default values 
+    will be used.
+    '''
+
+    @property
+    def unique_channels(self) -> "dict[str,str]":
+        """Mapping of special channel names channel_name : displayed_name"""
+        from nea_tools.datatypes.scanparameters import get_channel_translations
+
+        return get_channel_translations(self.scanmode)
+
+    @property
+    def uuid(self):
+        """Unique identifier used to store scan in/retrieve scan from database."""
+        # if not self._events_called:
+        #     params = NewScanParametersEvent.get_last_scanparameters()
+        #     if params is not None:
+        #         warn("Scan without with-statement. Using most recent Uuid", UserWarning)
+        #         return params.Uuid
+        #     warn("Scan without with-statement. No Uuid available", UserWarning)
+        #     return None
+        
+        return self._uuid
+
+    @property
+    def is_completed(self):
+        """True if scan was finished"""
+        return self._is_completed
+
+    @property
+    def pixel_position(self):
+        return self._pixel_position
+
+    @property
+    def scanparameters(self):
+        """ScanParamters used to invoke Logic.Scan"""
+        return self._scanparameters
+
+    @property
+    def scanmode(self) -> str:
+        """ScanMode written to ScanParameters"""
+        return self._scanmode
+    @property
+    def microscope(self):
+        return self._microscope
+
+    # @_is_sdk_supported
+    def __init__(self, microscope, mirror_pos = 0, **custom_parameters):
+        # creating new parameters from default
+        
+        self._microscope = microscope
+
+        self._scanparameters = self._microscope.context.Logic.DefaultScanParameters.Spawn()
+
+        self._scanmode = "Whitelight"
+        self._scanparameters.ScanMode = self._microscope.nea.ScanMode.Whitelight
+        self._scanparameters.PhysicalRangeM = self._microscope.nea.Range()
+        self._scanparameters.PhysicalRangeM.Low = mirror_pos
+        self._scanparameters.PhysicalRangeM.High = mirror_pos
+        self.set_custom_parameters(**custom_parameters)
+
+        self.duration = self.scanparameters.Duration.TotalSeconds
+        self._is_completed = False
+        self._events_called = False
+        self._uuid = None
+        self._data = None
+        self._pixel_position = None
+        self._scan_ended = Event()
+
+    def __enter__(self):
+        # logging.debug(f'subscribing events {self.events}') #only debug reason
+        context = self._microscope.context
+        context.Logic.ScanStarted += self._on_scan_started
+        context.Logic.ScanEnded += self._on_scan_ended
+        return self
+
+    def __exit__(self, exception_type, exception_value, traceback):
+        # if self.is_scanning:
+        #     self.cancel_scan()
+        context = self._microscope.context
+        context.Logic.ScanStarted -= self._on_scan_started
+        context.Logic.ScanEnded -= self._on_scan_ended
+        if exception_type is KeyboardInterrupt:
+            context.Microscope.Cancel.Execute()
+
+    def set_custom_parameters(self, **custom_parameters):
+        """Writes custom_parameters to underlying scanparamters"""
+        for key, value in custom_parameters.items():
+            setter = getattr(self._scanparameters, f'set_{key}')
+            setter(value)
+
+    # tasks
+    def pause_scan(self):
+        """Suspend scanning"""
+        if not self._microscope.context.Logic.PauseScan.CanExecute():
+            from nea_tools.utils.exceptions import IncorrectStateError
+
+            raise IncorrectStateError("PauseScan",None,self._microscope.context.Logic.CurrentState)
+        self._microscope.context.Logic.PauseScan.Execute()
+
+    def continue_scan(self):
+        """Start scan after pausing"""
+        if not self._microscope.context.Logic.ContinueScan.CanExecute():
+            from nea_tools.utils.exceptions import IncorrectStateError
+
+            raise IncorrectStateError("ContinueScan",None,self._microscope.context.Logic.CurrentState)
+        self._microscope.context.Logic.ContinueScan.Execute()
+
+    def cancel_scan(self):
+        """Abort Scan"""
+        if not self._microscope.context.Logic.CancelScan.CanExecute():
+            from nea_tools.utils.exceptions import IncorrectStateError
+
+            raise IncorrectStateError("CancelScan",None,self._microscope.context.Logic.CurrentState)
+        self._microscope.context.Logic.CancelScan.Execute()
+
+    def scan(self):
+        """Runs scan using defined or default ScanParameters"""
+        logic = self._microscope.context.Logic
+        if not logic.Scan.CanExecute(self.scanparameters):
+            from nea_tools.utils.exceptions import IncorrectStateError
+
+            raise IncorrectStateError("Scan", self.scanparameters, logic.CurrentState)
+        self._uuid = None
+        self._data = None
+        self._is_completed = False
+        self._events_called = False
+        self._pixel_position = None
+        self._scan_ended.clear()
+        logic.Scan.Execute(self.scanparameters)
+
+    # Verification Bools
+    @property
+    def is_prescanning(self):
+        '''Shows if prescan was started, no matter if paused or not.'''
+        return self._microscope.context.Logic.get_IsPreScanning()
+
+    @property
+    def is_scanning(self):
+        '''Shows if scan procedure (setting lasers, prescan and scan) is running.'''
+        return self._microscope.context.Logic.get_IsScanning()
+
+    @property
+    def is_scan_in_progress(self):
+        '''Shows if a scan was started, no matter if paused or not.'''
+        return self._microscope.context.Logic.get_IsScanInProgress()
+
+    @property
+    def is_pausing_scan(self):
+        """Determines whether scan is suspended"""
+        return self._microscope.context.Logic.get_IsPausingScan()
+
+    # OnEvents
+    def _on_scan_started(self, sender, args):
+        """Will be called when scan is started"""
+        print(f"Started {self.__class__.__name__}")
+        self._is_completed = False
+        self._events_called = True
+
+    def _on_scan_ended(self, sender, args):
+        """Will be called when scan finishes"""
+        print(f"Finished Scan with ID <{args.ScanParameters.Uuid}>")
+        self._uuid = args.ScanParameters.Uuid
+        self._data = None
+        self._is_completed = args.IsCompleted
+        self._pixel_position = args.PixelPosition
+        self._scanparameters = args.ScanParameters
+        self._events_called = True
+        self._scan_ended.set()
+
+    def wait_for_scan(self, timeout: float = None) -> float:
+        """
+        Wait for the scan-end event and return the elapsed time in seconds.
+        A positive timeout raises TimeoutError; 0 or None waits indefinitely.
+        """
+        if timeout is not None and timeout < 0:
+            raise ValueError("timeout must not be negative")
+        start = monotonic()
+        while True:
+            remaining = timeout - (monotonic() - start) if timeout else None
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError("Timed out waiting for the scan to end; the scan may still be running.")
+            if self._scan_ended.wait(min(1.0, remaining) if remaining is not None else 1.0):
+                break
+            if timeout and monotonic() - start >= timeout:
+                raise TimeoutError("Timed out waiting for the scan to end; the scan may still be running.")
+            if self.is_scanning:
+                self._print_progress()
+        scantime = monotonic() - start
+        print(f'{self.__class__.__name__} scan finished\t\t', end='\r')
+        sleep(0.5)  # making sure, everything is finished properly
+        return scantime
+
+    async def await_async(self, timeout=None):
+        if timeout is not None and timeout < 0:
+            raise ValueError("timeout must not be negative")
+        start = monotonic()
+        while not self._scan_ended.is_set():
+            remaining = timeout - (monotonic() - start) if timeout else None
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError("Timed out waiting for the scan to end; the scan may still be running.")
+            await asyncio.sleep(min(1.0, remaining) if remaining is not None else 1.0)
+            if timeout and not self._scan_ended.is_set() and monotonic() - start >= timeout:
+                raise TimeoutError("Timed out waiting for the scan to end; the scan may still be running.")
+            if not self._scan_ended.is_set() and self.is_scanning:
+                self._print_progress()
+        scantime = monotonic() - start
+        print(f'{self.__class__.__name__} scan finished\t\t', end='\r')
+        await asyncio.sleep(1)  # making sure, everything is finished properly
+        return scantime
+
+    def _print_progress(self):
+        progress = self._microscope.context.Microscope.Py.RouteProgress
+        remaining = int((1 - progress) * self.duration)
+        print(f'Scanning: {int(progress * 100)} %, {remaining // 60}:{remaining % 60:02}    ', end='\r')
+
+    @property
+    def data(self) -> "dict[str,np.ndarray]":
+        """
+        Contains all scan data of the scan as `dict`.
+        Returns `None` if scan has not been finished yet. 
+        """
+        scan_uuid = self.uuid
+        if not scan_uuid:
+            return None
+        cached = self._data
+        if cached is not None and cached[0] == scan_uuid:
+            return cached[1]
+
+        from nea_tools import database
+
+        channels = {}
+        for signal in ('M', 'O'):
+            for harmonic in range(0, 5):
+                for ap in ('A', 'P'):
+                    channel = signal+str(harmonic)+ap
+                    if (data := database.get_data(scan_uuid, channel)) is not None:
+                        channels[channel] = data
+        for channel in ('EA', 'EP', 'M', 'Z', 'F'):
+            if (data := database.get_data(scan_uuid, channel)) is not None:
+                channels[channel] = data
+        for channel, name in self.unique_channels.items():
+            if channel in channels:
+                channels[name] = channels[channel]
+
+        if self.uuid != scan_uuid:
+            raise RuntimeError("Scan changed while its data was being loaded; retry the read.")
+        if channels:
+            self._data = (scan_uuid, channels)
+        return channels
+
+
+    def _as_nea_range(self, low, high):
+        range_ = self._microscope.nea.Range()
+        range_.Low, range_.High = low, high
+        return range_
+
+    def _remove_duplicates_from_dict(self, params):
+        params.pop("self", None)
+        params.pop("custom_parameters", None)
+        return params
+
+    def overwrite_uuid(self, uuid:str):
+        from System import Guid
+
+        self._uuid = Guid(uuid)
+        self._data = None
+        self._events_called = True
