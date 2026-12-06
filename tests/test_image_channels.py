@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-from PySide6.QtCore import QPointF
+from PySide6.QtCore import QPointF, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
 
@@ -26,6 +26,19 @@ class ImageChannelTests(unittest.TestCase):
 
     def tearDown(self):
         self.window.close()
+
+    def _draw_reference(self):
+        self.window.show()
+        self.app.processEvents()
+        panel = self.window.parameter_panel
+        preview = self.window.image_preview
+        panel.drift_reference_area.click()
+        center = preview._canvas_rect().center().toPoint()
+        offset = type(center)(30, 30)
+        QTest.mousePress(preview, Qt.LeftButton, pos=center - offset)
+        QTest.mouseMove(preview, center + offset)
+        QTest.mouseRelease(preview, Qt.LeftButton, pos=center + offset)
+        self.assertIsNotNone(panel.reference_area_parameters)
 
     def test_channel_controls_are_centered_below_preview(self):
         self.window.show()
@@ -62,18 +75,8 @@ class ImageChannelTests(unittest.TestCase):
             return image_data.pixelColor(round(point.x() * ratio), round(point.y() * ratio))
 
         initial = image()
-        ratio = initial.devicePixelRatio()
-        x = round(center.x() * ratio)
-        y = round(center.y() * ratio)
-        radius = round(31 * ratio)
-        self.assertGreaterEqual(
-            min(
-                initial.pixelColor(px, py).red()
-                for px in range(x - radius, x + radius + 1)
-                for py in range(y - radius, y + radius + 1)
-            ),
-            220,
-        )
+        marker_color = pixel(initial, center)
+        self.assertGreater(marker_color.red(), marker_color.green())
         preview.set_tip_position(51, 51)
         outside = image()
         self.assertNotEqual(pixel(initial, center), pixel(outside, center))
@@ -97,6 +100,33 @@ class ImageChannelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             preview.set_tip_position(float("nan"), 50)
         self.assertEqual(preview.tip_position, QPointF(50.3, 50.2))
+
+    def test_theme_and_accent_switch_preserves_scan_state(self):
+        self._draw_reference()
+        panel = self.window.parameter_panel
+        panel.scanner_position_x.setValue(42)
+        lock = panel.drift_reference_position_lock
+        lock.click()
+        parameters = panel.current_parameters()
+        dark_icon = lock.icon().pixmap(22, 22).toImage()
+
+        self.window.style_actions["Teal"].trigger()
+        self.window.theme_action.trigger()
+        self.app.processEvents()
+        self.assertEqual(self.window.theme_name, "Light")
+        self.assertEqual(self.window.theme_action.text(), "Dark theme")
+        self.assertEqual(self.window.accent_name, "Teal")
+        self.assertTrue(self.window.style_actions["Teal"].isChecked())
+        self.assertEqual(panel.current_parameters(), parameters)
+        self.assertTrue(lock.isChecked())
+        self.assertNotEqual(lock.icon().pixmap(22, 22).toImage(), dark_icon)
+        self.assertEqual(self.window.image_preview.theme_background.name(), "#f4f5f7")
+
+        self.window.theme_action.trigger()
+        self.assertEqual(self.window.theme_name, "Dark")
+        self.assertEqual(self.window.accent_name, "Teal")
+        self.assertEqual(panel.current_parameters(), parameters)
+        self.assertEqual(self.window.image_preview.theme_background.name(), "#1e1e1e")
 
     def test_tip_marker_scale_changes_rendered_size(self):
         self.window.show()
@@ -190,6 +220,36 @@ class ImageChannelTests(unittest.TestCase):
         warning.assert_called_once()
         self.assertIsNone(self.window._measurement_thread)
 
+    def test_reference_start_requires_connection(self):
+        self._draw_reference()
+        with patch("step_scan_app.QMessageBox.warning") as warning:
+            self.window.parameter_panel.reference_start_button.click()
+        warning.assert_called_once()
+        self.assertEqual(warning.call_args.args[1], "Reference")
+        self.assertIsNone(self.window._measurement_thread)
+
+    def test_reference_start_requires_a_rectangle(self):
+        self.assertIsNone(self.window.reference_area_parameters)
+        self.window.connected = True
+        with patch("step_scan_app.QMessageBox.warning") as warning, \
+             patch("step_scan_app.CustomWhiteLightScan") as factory:
+            self.window.parameter_panel.reference_start_button.click()
+        warning.assert_called_once()
+        self.assertIn("rectangle", warning.call_args.args[2].lower())
+        factory.assert_not_called()
+        self.assertIsNone(self.window._measurement_thread)
+
+    def test_reference_start_rejects_zero_area(self):
+        self._draw_reference()
+        self.window.connected = True
+        self.window.parameter_panel.drift_reference_scan_area_x.setValue(0)
+        with patch("step_scan_app.QMessageBox.warning") as warning, \
+             patch("step_scan_app.CustomWhiteLightScan") as factory:
+            self.window.parameter_panel.reference_start_button.click()
+        self.assertIn("greater than zero", warning.call_args.args[2].lower())
+        factory.assert_not_called()
+        self.assertIsNone(self.window._measurement_thread)
+
     def test_incomplete_overview_scan_reports_failure(self):
         measurement = Mock()
         measurement.__enter__ = Mock(return_value=measurement)
@@ -261,6 +321,7 @@ class ImageChannelTests(unittest.TestCase):
                     QTest.qWait(10)
                 self.assertTrue(started.is_set())
                 self.assertFalse(panel.scan_start_button.isEnabled())
+                self.assertFalse(panel.reference_start_button.isEnabled())
                 self.assertFalse(self.window.get_image_button.isEnabled())
                 panel.scanner_position_x.setValue(25)
                 panel.mirror_position.setValue(555)
@@ -287,8 +348,120 @@ class ImageChannelTests(unittest.TestCase):
         measurement.wait_for_scan.assert_called_once_with()
         self.assertIs(self.window._image_channels, data)
         self.assertEqual(self.window.image_preview.image.width(), 3)
+        self.assertEqual(self.window.image_preview.parameters.scanner_position_x, 21.3)
         self.assertEqual(self.window.status_field_4.text(), "Overview Map complete")
         self.assertTrue(panel.scan_start_button.isEnabled())
+        self.assertTrue(panel.reference_start_button.isEnabled())
+
+    def test_reference_start_scans_independent_snapshot_and_displays_it(self):
+        self._draw_reference()
+        panel = self.window.parameter_panel
+        for name, value in (
+            ("position_x", 22.25), ("position_y", 33.5),
+            ("scan_area_x", 4.2), ("scan_area_y", 2.3),
+            ("pixel_area_x", 101), ("pixel_area_y", 202),
+            ("rotation", 90), ("mirror_position", 321),
+        ):
+            getattr(panel, "drift_reference_" + name).setValue(value)
+        panel.drift_reference_integration_time.setCurrentIndex(30)
+        integration_time = self.window.reference_area_parameters.integration_time
+        panel.mirror_position.setValue(555)
+        data = {"Z": np.zeros((2, 3))}
+        started, release = threading.Event(), threading.Event()
+        measurement = Mock()
+        measurement.__enter__ = Mock(return_value=measurement)
+        measurement.__exit__ = Mock(return_value=False)
+        measurement.is_completed = True
+        measurement.data = data
+
+        def scan():
+            started.set()
+            if not release.wait(3):
+                raise TimeoutError("Test did not release the scan")
+
+        measurement.scan.side_effect = scan
+        sdk_whitelight = Mock()
+        handler = SimpleNamespace(connected=True, scan=SimpleNamespace(Whitelight=sdk_whitelight))
+        defaults = SimpleNamespace(LaserSourceTargetWavelength=1.5)
+        self.window.handler = handler
+        self.window.context = SimpleNamespace(
+            Logic=SimpleNamespace(DefaultScanParameters=SimpleNamespace(Spawn=lambda: defaults))
+        )
+        self.window.approach_sample = Mock()
+        self.window.connected = True
+
+        with patch("step_scan_app.CustomWhiteLightScan", return_value=measurement) as factory, \
+             patch("step_scan_app.QMessageBox.critical") as critical, \
+             patch("step_scan_app.QMessageBox.warning") as warning:
+            try:
+                panel.reference_start_button.click()
+                deadline = time.monotonic() + 2
+                while not started.is_set() and time.monotonic() < deadline:
+                    QTest.qWait(10)
+                self.assertTrue(started.is_set())
+                self.assertFalse(panel.reference_start_button.isEnabled())
+                self.assertFalse(panel.scan_start_button.isEnabled())
+                self.assertFalse(self.window.get_image_button.isEnabled())
+                panel.drift_reference_position_x.setValue(44)
+                panel.drift_reference_mirror_position.setValue(600)
+            finally:
+                release.set()
+                deadline = time.monotonic() + 2
+                while self.window._measurement_thread is not None and time.monotonic() < deadline:
+                    QTest.qWait(10)
+            self.assertIsNone(self.window._measurement_thread)
+
+        critical.assert_not_called()
+        warning.assert_not_called()
+        sdk_whitelight.assert_not_called()
+        self.assertEqual(factory.call_args.args, (handler, 321))
+        params = factory.call_args.kwargs
+        self.assertEqual(params["Name"], "Reference_WL_321.000_um")
+        self.assertEqual((params["PhysicalOffsetX"], params["PhysicalOffsetY"]), (22.25, 33.5))
+        self.assertEqual((params["PhysicalSizeX"], params["PhysicalSizeY"]), (4.2, 2.3))
+        self.assertEqual((params["TargetResolutionWidth"], params["TargetResolutionHeight"]), (101, 202))
+        self.assertAlmostEqual(params["Angle"], math.pi / 2)
+        self.assertEqual(params["TargetMillisecondsPerPixel"], integration_time)
+        self.assertEqual(params["LaserSourceTargetWavelength"], 1.5)
+        self.window.approach_sample.assert_called_once()
+        measurement.scan.assert_called_once()
+        measurement.wait_for_scan.assert_called_once()
+        self.assertIs(self.window._image_channels, data)
+        self.assertEqual(self.window.image_preview.parameters.scanner_position_x, 22.25)
+        self.assertEqual(self.window.image_preview.parameters.scan_area_x, 4.2)
+        self.assertEqual(self.window.status_field_4.text(), "Reference complete")
+        self.assertTrue(panel.reference_start_button.isEnabled())
+        self.assertTrue(panel.scan_start_button.isEnabled())
+
+    def test_incomplete_reference_scan_reports_failure(self):
+        self._draw_reference()
+        measurement = Mock()
+        measurement.__enter__ = Mock(return_value=measurement)
+        measurement.__exit__ = Mock(return_value=False)
+        measurement.is_completed = False
+        measurement.data = {"Z": np.zeros((2, 2))}
+        handler = SimpleNamespace(connected=True, scan=None)
+        defaults = SimpleNamespace(LaserSourceTargetWavelength=1.5)
+        context = SimpleNamespace(
+            Logic=SimpleNamespace(DefaultScanParameters=SimpleNamespace(Spawn=lambda: defaults))
+        )
+        self.window.handler = handler
+        self.window.context = context
+        self.window.connected = True
+        with patch("step_scan_app.CustomWhiteLightScan", return_value=measurement), \
+             patch("step_scan_app.QMessageBox.critical") as critical:
+            self.window.parameter_panel.reference_start_button.click()
+            deadline = time.monotonic() + 2
+            while self.window._measurement_thread is not None and time.monotonic() < deadline:
+                QTest.qWait(10)
+            self.assertIsNone(self.window._measurement_thread)
+        critical.assert_called_once_with(
+            self.window, "Reference failed", "Reference scan did not complete."
+        )
+        self.assertEqual(self.window.status_field_4.text(), "Reference failed")
+        self.assertTrue(self.window.parameter_panel.reference_start_button.isEnabled())
+        self.assertTrue(self.window.parameter_panel.scan_start_button.isEnabled())
+        self.assertEqual(self.window._image_channels, {})
 
     def test_selector_switches_images_and_replaces_old_channels(self):
         data = {"M1A": np.zeros((2, 3)), "Z": np.ones((4, 5))}

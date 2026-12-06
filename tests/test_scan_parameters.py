@@ -7,10 +7,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QLocale, QPointF, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QDoubleSpinBox
+from PySide6.QtWidgets import QApplication, QDialog, QDoubleSpinBox, QScrollArea
 
 from step_scan_app import (
-    BasicScanParameters, ImagePreview, ParameterPanel, StepScanGui,
+    BasicScanParameters, ImagePreview, LEFT_PANEL_WIDTH, ParameterPanel, StepScanGui,
     StepScanParameters, WhiteLightScanParameters,
 )
 
@@ -30,7 +30,10 @@ class ScanParametersTests(unittest.TestCase):
             for control in root.findChildren(QDoubleSpinBox):
                 with self.subTest(control=control.objectName()):
                     self.assertEqual(control.locale().decimalPoint(), ".")
-                    self.assertIn(".", control.text())
+                    if control.text() != "Not set":
+                        self.assertIn(".", control.text())
+                    else:
+                        self.assertFalse(control.isEnabled())
 
         control = window.parameter_panel.scanner_position_x
         control.lineEdit().selectAll()
@@ -85,6 +88,48 @@ class ScanParametersTests(unittest.TestCase):
         QTest.keyClick(panel.scanner_position_x.lineEdit(), Qt.Key_Return)
         self.assertEqual(window.overview_map_parameters.scanner_position_x, 42.0)
 
+    def test_parameter_panel_fits_fixed_width_across_tabs_and_themes(self):
+        app = QApplication.instance() or QApplication([])
+        window = StepScanGui()
+        self.addCleanup(window.close)
+        window.show()
+        app.processEvents()
+        scroll = window.findChild(QScrollArea)
+        panel = window.parameter_panel
+        left_panel = scroll.parentWidget()
+        fixed_width = left_panel.width()
+        self.assertGreaterEqual(fixed_width, LEFT_PANEL_WIDTH)
+        self.assertEqual(left_panel.minimumWidth(), fixed_width)
+        self.assertEqual(left_panel.maximumWidth(), fixed_width)
+
+        for theme in ("Dark", "Light"):
+            if window.theme_name != theme:
+                window.theme_action.trigger()
+            for width in (1180, 1500):
+                for height in (500, 760, 1100):
+                    window.resize(width, height)
+                    for index in range(panel.tabs.count()):
+                        panel.tabs.setCurrentIndex(index)
+                        app.processEvents()
+                        with self.subTest(theme=theme, width=width, height=height, tab=index):
+                            self.assertEqual(left_panel.width(), fixed_width)
+                            self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+                            self.assertFalse(scroll.horizontalScrollBar().isVisible())
+                            self.assertLessEqual(
+                                panel.minimumSizeHint().width(), scroll.viewport().width()
+                            )
+
+        for control in (
+            panel.scanner_position_x,
+            panel.drift_reference_position_x,
+            panel.drift_reference_scan_area_x,
+        ):
+            control.setValue(control.maximum())
+            editor = control.lineEdit()
+            self.assertGreaterEqual(
+                editor.width(), editor.fontMetrics().horizontalAdvance(editor.text()) + 8
+            )
+
     def test_basic_fields_are_inherited_by_step_scan(self):
         basic_fields = {field.name for field in fields(BasicScanParameters)}
         self.assertEqual(
@@ -112,15 +157,27 @@ class ScanParametersTests(unittest.TestCase):
         self.addCleanup(window.close)
         panel = window.parameter_panel
         overview = window.overview_map_parameters
-        reference = window.reference_area_parameters
         step = window.step_scan_parameters
+        self.assertIsNone(window.reference_area_parameters)
+        self.assertFalse(panel.drift_reference_position_x.isEnabled())
+        self.assertEqual(panel.drift_reference_position_x.text(), "Not set")
+        window.show()
+        app.processEvents()
+        panel.drift_reference_area.click()
+        center = window.image_preview._canvas_rect().center().toPoint()
+        offset = type(center)(30, 30)
+        QTest.mousePress(window.image_preview, Qt.LeftButton, pos=center - offset)
+        QTest.mouseMove(window.image_preview, center + offset)
+        QTest.mouseRelease(window.image_preview, Qt.LeftButton, pos=center + offset)
+        reference = window.reference_area_parameters
+        self.assertIsNotNone(reference)
         self.assertIs(overview, panel.overview_map_parameters)
         self.assertIs(reference, panel.reference_area_parameters)
         self.assertIs(step, panel.step_scan_parameters)
         self.assertIs(type(overview), WhiteLightScanParameters)
-        self.assertIs(type(reference), BasicScanParameters)
+        self.assertIs(type(reference), WhiteLightScanParameters)
         self.assertIs(type(step), StepScanParameters)
-        for parameters in (overview, reference, step):
+        for parameters in (overview, step):
             self.assertEqual((parameters.scanner_position_x, parameters.scanner_position_y), (50, 50))
         self.assertEqual((panel.scanner_position_x.value(), panel.scanner_position_y.value()), (50, 50))
         self.assertEqual(panel.mirror_position.value(), 800)
@@ -156,6 +213,8 @@ class ScanParametersTests(unittest.TestCase):
                 self.assertEqual(getattr(reference, name), value)
         panel.drift_reference_integration_time.setCurrentIndex(40)
         self.assertEqual(reference.integration_time, float(panel.drift_reference_integration_time.currentText()))
+        panel.drift_reference_mirror_position.setValue(345)
+        self.assertEqual(reference.mirror_position, 345)
         self.assertEqual(overview, overview_snapshot)
         self.assertEqual(step, initial_step)
         self.assertEqual(window.image_preview.parameters.scanner_position_x, 21.3)

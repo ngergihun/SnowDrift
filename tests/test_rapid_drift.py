@@ -38,14 +38,14 @@ class RapidDriftTests(unittest.TestCase):
         self.assertFalse(group.isCheckable())
         self.assertTrue(self.panel.drift_reference_image.isVisible())
         self.panel.drift_reference_image.setCurrentText("Z")
-        self.panel.drift_reference_scan_area_x.setValue(3)
+        self.panel.drift_reference_pixel_area_x.setValue(30)
         self.panel.tabs.setCurrentIndex(1)
         self.panel.tabs.setCurrentIndex(0)
         self.app.processEvents()
         self.assertTrue(self.panel.drift_reference_image.isVisible())
         self.assertTrue(self.panel.drift_reference_image.isEnabled())
         self.assertEqual(self.panel.drift_reference_image.currentText(), "Z")
-        self.assertEqual(self.panel.drift_reference_scan_area_x.value(), 3)
+        self.assertEqual(self.panel.drift_reference_pixel_area_x.value(), 30)
 
     def test_rapid_drift_controls_are_independent_and_retain_selection(self):
         checkbox = self.panel.rapid_drift_enabled
@@ -82,7 +82,7 @@ class RapidDriftTests(unittest.TestCase):
         self.assertTrue(rapid_image.isEnabled())
         self.assertEqual(rapid_image.currentText(), "Z")
 
-    def test_area_scan_fields_are_enabled_and_independent(self):
+    def test_area_scan_settings_are_independent_before_rectangle(self):
         names = [
             "scanner_position_x", "scanner_position_y",
             "scan_area_x", "scan_area_y",
@@ -96,31 +96,28 @@ class RapidDriftTests(unittest.TestCase):
         overview_tab = self.panel.tabs.widget(0)
         for name, field in zip(names, fields):
             self.assertTrue(overview_tab.isAncestorOf(field))
-            self.assertTrue(field.isEnabled())
-            self.assertEqual(field.value(), getattr(self.panel, name).value())
+            if name.startswith(("scanner_position", "scan_area")):
+                self.assertFalse(field.isEnabled())
+                self.assertEqual(field.text(), "Not set")
+            else:
+                self.assertTrue(field.isEnabled())
+                self.assertEqual(field.value(), getattr(self.panel, name).value())
         self.assertTrue(integration.isEnabled())
         self.assertTrue(overview_tab.isAncestorOf(integration))
         self.assertEqual(integration.currentText(), self.panel.integration_time_combo.currentText())
 
         self.panel.rapid_drift_enabled.setChecked(True)
-        self.assertTrue(all(field.isEnabled() for field in fields))
         self.assertTrue(integration.isEnabled())
-        self.panel.drift_reference_position_x.setValue(20)
-        self.panel.drift_reference_scan_area_x.setValue(3)
         self.panel.drift_reference_pixel_area_x.setValue(25)
         integration.setCurrentIndex(30)
         self.panel.drift_reference_rotation.setValue(45)
-        self.assertNotEqual(self.panel.scanner_position_x.value(), 20)
-        self.assertNotEqual(self.panel.scan_area_x.value(), 3)
         self.assertNotEqual(self.panel.pixel_area_x.value(), 25)
         self.assertNotEqual(self.panel.integration_time_combo.currentIndex(), 30)
         self.assertNotEqual(self.panel.rotation.value(), 45)
 
         self.panel.rapid_drift_enabled.setChecked(False)
-        self.assertTrue(all(field.isEnabled() for field in fields))
         self.assertTrue(integration.isEnabled())
-        self.assertEqual(self.panel.drift_reference_position_x.value(), 20)
-        self.assertEqual(self.panel.drift_reference_scan_area_x.value(), 3)
+        self.assertIsNone(self.panel.reference_area_parameters)
         self.assertEqual(self.panel.drift_reference_pixel_area_x.value(), 25)
         self.assertEqual(integration.currentIndex(), 30)
         self.assertEqual(self.panel.drift_reference_rotation.value(), 45)

@@ -57,20 +57,23 @@ python step_scan_app.py
 ```
 
 The GUI can open without the neaSNOM SDK, but connecting to the instrument and measuring require the SDK and network access.
+The GUI starts with a dark theme and blue accent. Use **Menu > Light theme**
+to switch appearance and **Menu > Style** to choose an accent color.
 The GUI uses `scan_control.neaSNOM` to connect; SDK modules requiring the microscope context are imported after the connection is established. Disconnect retains the existing GUI behavior of departing the sample before disconnecting.
 If the SDK retains modules bound to a previous connection, reconnecting reports an error; restart the application before connecting again.
 Single measurements use the SDK's `Whitelight` scan when available, otherwise `scan_control.CustomWhiteLightScan`. The custom fallback passes the wavelength parameter to the SDK scan-parameter setter.
 The Overview Map Start button runs `CustomWhiteLightScan` using a snapshot of the Overview Map fields, including its mirror position and rotation in degrees. It uses the existing approach routine and displays the returned channels in the image preview.
+Draw a reference rectangle before using the Drift reference Start button. It runs `CustomWhiteLightScan` with a snapshot of the reference fields, including its separate mirror position. The returned channels replace the preview, whose axes initially use the reference scan geometry.
 The custom scan waits for the SDK scan-end event; measurement controls remain disabled if that event is not received.
 Numeric GUI controls use a dot as the decimal separator regardless of the system locale.
 After a single measurement, use the Channel selector below the image to display any returned channel without measuring again.
 Before the first measurement, the selector offers Z, M1A, M1P, and O2A. Measurements retain the selected channel when available; otherwise, the first returned channel is displayed.
 The image crosshair marks the tip position in physical coordinates, initially (50, 50) µm; it is hidden when outside the displayed scan area. The position is a placeholder until microscope readout is connected and can be updated via `image_preview.set_tip_position(x, y)`. Set its size with `image_preview.set_tip_marker_scale(scale)`; the GUI starts at scale 0.5. Scan parameter positions also default to (50, 50) µm.
 Overlay tools appear to the right of the image and are enabled in the Rapid Scan tab.
-The Overview Map Drift reference controls are enabled independently of the Rapid Scan drift-correction checkbox. These controls are configuration only; the Rapid Scan workflow is not yet implemented.
-The Overview Map Reference area tool draws one rectangle without grid points and deactivates after a valid drawing. The rectangle can still be moved, resized, or deleted; select the tool again to replace it. Its position and size stay synchronized with the reference fields, rounded to four decimal places. Field edits affect the rectangle only after one has been drawn. Selections outside the control ranges or too small to represent are rejected with a status message. The tool also emits `ImagePreview.scan_region_selected` with a `StepScanParameters` copy containing the unrounded physical center and size. The other overlay tools remain available only in Rapid Scan.
+The Overview Map Drift reference controls are enabled independently of the Rapid Scan drift-correction checkbox. The Rapid Scan workflow is not yet implemented.
+The Overview Map Reference area tool draws one rectangle without grid points and deactivates after a valid drawing. Position and area are unset and cannot be edited until a rectangle is drawn. The rectangle can then be moved, resized, edited through the fields, or deleted; select the tool again to replace it. Its position and size stay synchronized with the reference fields, rounded to four decimal places. Deleting it clears the reference parameters and requires a new rectangle before scanning; other reference settings remain unchanged. Selections outside the control ranges or too small to represent are rejected with a status message. The tool also emits `ImagePreview.scan_region_selected` with a `StepScanParameters` copy containing the unrounded physical center and size. The other overlay tools remain available only in Rapid Scan.
 `StepScanParameters` extends `BasicScanParameters`; use keyword arguments when constructing these dataclasses.
-The GUI exposes live `overview_map_parameters`, `reference_area_parameters`, and `step_scan_parameters` instances. Step-scan basic fields remain independent of Overview Map edits. The existing single-measurement workflow still uses Overview Map geometry and the Step Scan IFG start position.
+The GUI exposes live `overview_map_parameters` and `step_scan_parameters` instances. `reference_area_parameters` is `None` until a reference rectangle is drawn and after it is deleted. Step-scan basic fields remain independent of Overview Map edits. The existing single-measurement workflow still uses Overview Map geometry and the Step Scan IFG start position.
 
 ## Configuration
 

@@ -43,4 +43,5 @@ py-modules = [
     "gui",
     "scan_control",
     "step_scan_app",
+    "step_scan_style",
 ]

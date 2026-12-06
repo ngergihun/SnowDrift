@@ -7,7 +7,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QScrollArea
 
 from step_scan_app import StepScanGui, StepScanParameters
 
@@ -24,6 +24,16 @@ class OverlayToolbarTests(unittest.TestCase):
 
     def tearDown(self):
         self.window.close()
+
+    def test_parameter_and_image_panels_are_adjacent(self):
+        left_panel = self.window.findChild(QScrollArea).parentWidget()
+        image_panel = self.window.image_preview.parentWidget()
+        for theme in ("Dark", "Light"):
+            if self.window.theme_name != theme:
+                self.window.theme_action.trigger()
+            self.app.processEvents()
+            with self.subTest(theme=theme):
+                self.assertEqual(image_panel.x(), left_panel.geometry().right() + 1)
 
     def test_toolbar_position_and_editing_follow_active_tab(self):
         tabs = self.window.parameter_panel.tabs
@@ -105,10 +115,7 @@ class OverlayToolbarTests(unittest.TestCase):
         panel.scan_area_x.setValue(10)
         panel.scan_area_y.setValue(8)
         self.app.processEvents()
-        panel.drift_reference_position_lock.click()
-        panel.drift_reference_scan_area_lock.click()
-        reference = panel.reference_area_parameters
-        reference_before = replace(reference)
+        reference_before = replace(panel._reference_settings)
         panel.drift_reference_area.click()
         preview = self.window.image_preview
         original = panel.current_parameters()
@@ -140,6 +147,7 @@ class OverlayToolbarTests(unittest.TestCase):
         QTest.mouseMove(preview, end)
         QTest.mouseRelease(preview, Qt.LeftButton, pos=end)
 
+        reference = panel.reference_area_parameters
         self.assertEqual(len(results), 1)
         selected = results[0]
         self.assertIsInstance(selected, StepScanParameters)
@@ -205,7 +213,7 @@ class OverlayToolbarTests(unittest.TestCase):
     def test_scan_region_rejects_zero_width(self):
         self.window.parameter_panel.drift_reference_area.click()
         preview = self.window.image_preview
-        reference_before = replace(self.window.reference_area_parameters)
+        reference_before = self.window.reference_area_parameters
         results = []
         preview.scan_region_selected.connect(results.append)
         start = preview._canvas_rect().center().toPoint()
@@ -222,7 +230,7 @@ class OverlayToolbarTests(unittest.TestCase):
     def test_reference_rejects_unrepresentable_selection(self):
         panel = self.window.parameter_panel
         preview = self.window.image_preview
-        original = replace(panel.reference_area_parameters)
+        original = panel.reference_area_parameters
 
         for selected, message in (
             (replace(panel.current_parameters(), scanner_position_x=-1), "outside"),
@@ -297,10 +305,31 @@ class OverlayToolbarTests(unittest.TestCase):
             (preview.reference_overlay["points"][0] + preview.reference_overlay["points"][1]) / 2
         ).toPoint()
         QTest.mouseClick(preview, Qt.LeftButton, pos=center)
+        panel.drift_reference_mirror_position.setValue(345)
+        if not panel.drift_reference_scan_area_lock.isChecked():
+            panel.drift_reference_scan_area_lock.click()
         preview.delete_selected_overlay()
         self.assertIsNone(preview.reference_overlay)
+        self.assertIsNone(panel.reference_area_parameters)
+        self.assertIsNone(self.window.reference_area_parameters)
+        self.assertFalse(panel.drift_reference_position_x.isEnabled())
+        self.assertFalse(panel.drift_reference_scan_area_lock.isChecked())
+        self.assertEqual(panel.drift_reference_position_x.text(), "Not set")
+        self.assertEqual(panel.drift_reference_mirror_position.value(), 345)
+        with patch("step_scan_app.QMessageBox.warning") as warning, \
+             patch("step_scan_app.CustomWhiteLightScan") as factory:
+            panel.reference_start_button.click()
+        self.assertIn("rectangle", warning.call_args.args[2].lower())
+        factory.assert_not_called()
         panel.drift_reference_scan_area_x.setValue(1.5)
         self.assertEqual(preview.overlays, [])
+        self.assertIsNone(panel.reference_area_parameters)
+        panel.drift_reference_area.click()
+        draw(0.3, 0.3, 0.5, 0.5)
+        self.assertIsNotNone(panel.reference_area_parameters)
+        self.assertEqual(panel.reference_area_parameters.mirror_position, 345)
+        self.assertTrue(panel.drift_reference_position_x.isEnabled())
+        assert_bounds()
 
     def test_inactive_reference_tool_only_edits_reference_in_overview(self):
         panel = self.window.parameter_panel

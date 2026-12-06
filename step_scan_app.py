@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QStatusBar,
+    QStyle,
     QTabWidget,
     QToolButton,
     QVBoxLayout,
@@ -45,6 +46,7 @@ from PySide6.QtWidgets import (
 )
 
 from scan_control import CustomWhiteLightScan, neaSNOM
+from step_scan_style import STYLE_ACCENTS, THEMES, material_style
 
 
 HOST = "nea-server"
@@ -52,205 +54,11 @@ FINGERPRINT = "af3b0d0f-cdbb-4555-9bdb-6fe200b64b51"
 PATH_TO_DLL = ""
 CONTACT_TA_PERCENTAGE = 0.8
 INPUT_WIDTH = 92
+PAIR_INPUT_WIDTH = 80
+LEFT_PANEL_WIDTH = 520
 MIN_OVERLAY_SPACING_UM = 0.005
 DEFAULT_OVERLAY_POINT_COUNT = 4
 PAINT_GRID_SPACING_UM = 0.05
-
-MATERIAL_STYLE = """
-QMainWindow {
-    background: #f2f2f2;
-    color: #1d1b20;
-    font-family: "Segoe UI", "Roboto", Arial, sans-serif;
-    font-size: 11pt;
-}
-QMenuBar {
-    background: #f2f2f2;
-    color: #1d1b20;
-    padding: 4px 4px;
-}
-QMenuBar::item {
-    border-radius: 3px;
-    padding: 6px 10px;
-}
-QMenuBar::item:selected {
-    background: #ffd6ea;
-}
-QMenu {
-    background: #f2f2f2;
-    border: 0;
-    border-radius: 8px;
-    padding: 6px;
-}
-QMenu::item {
-    border-radius: 3px;
-    padding: 8px 28px 8px 26px;
-}
-QMenu::item:selected {
-    background: #ffd6ea;
-}
-QScrollArea,
-QScrollArea > QWidget > QWidget {
-    background: #f2f2f2;
-}
-QTabWidget::pane {
-    border: 0;
-    border-radius: 3px;
-    background: #f2f2f2;
-    top: -1px;
-}
-QTabBar::tab {
-    min-height: 30px;
-    padding: 7px 14px;
-    color: #49454f;
-    background: transparent;
-    border: 0;
-    border-bottom: 3px solid transparent;
-}
-QTabBar::tab:selected {
-    color: #ff1493;
-    border-bottom-color: #ff1493;
-}
-QTabBar::tab:hover {
-    background: #e8e8e8;
-    border-radius: 3px;
-}
-QGroupBox {
-    border: 0;
-    border-radius: 3px;
-    margin-top: 16px;
-    padding: 16px 10px 10px 10px;
-    background: #f2f2f2;
-    font-weight: 600;
-    color: #1d1b20;
-}
-QGroupBox::title {
-    subcontrol-origin: margin;
-    subcontrol-position: top left;
-    left: 10px;
-    padding: 0 6px;
-    color: #ff1493;
-    background: #f2f2f2;
-}
-QLabel {
-    color: #49454f;
-}
-QDoubleSpinBox,
-QSpinBox,
-QComboBox,
-QLineEdit {
-    min-height: 22px;
-    max-height: 30px;
-    border: 1px solid #ff1493;
-    border-radius: 3px;
-    padding: 3px 8px;
-    background: #f2f2f2;
-    color: #1d1b20;
-    selection-background-color: #ffd6ea;
-    selection-color: #000000;
-}
-QDoubleSpinBox:focus,
-QSpinBox:focus,
-QComboBox:focus,
-QLineEdit:focus {
-    border: 2px solid #ff1493;
-}
-QDoubleSpinBox#parameterSpinBox::up-button,
-QDoubleSpinBox#parameterSpinBox::down-button,
-QSpinBox#parameterSpinBox::up-button,
-QSpinBox#parameterSpinBox::down-button {
-    subcontrol-origin: border;
-    width: 0px;
-    border: none;
-}
-QComboBox::drop-down {
-    border: 0;
-    width: 22px;
-}
-QPushButton {
-    min-height: 28px;
-    max-height: 30px;
-
-    border: 1px solid #ff1493;
-    border-radius: 8px;
-    padding: 6px 14px;
-    background: #f2f2f2;
-    color: #1d192b;
-    font-weight: 600;
-}
-QPushButton:hover {
-    background: #e8e8e8;
-}
-QPushButton:pressed {
-    background: #dedede;
-}
-QPushButton:disabled {
-    background: #f2f2f2;
-    color: #938f99;
-}
-QPushButton#measureButton {
-    background: #f2f2f2;
-    color: #1d1b20;
-    border: 1px solid #ff1493;
-}
-QPushButton#measureButton:hover {
-    background: #e8e8e8;
-}
-QPushButton#measureButton:pressed {
-    background: #dedede;
-}
-QToolButton {
-    border: 1px solid #ff1493;
-    border-radius: 3px;
-    background: transparent;
-}
-QToolButton:hover {
-    background: #e8e8e8;
-}
-QToolButton:checked {
-    background: #ffd6ea;
-}
-QToolButton:disabled {
-    background: transparent;
-}
-QFrame#overlayToolbar {
-    background: #f2f2f2;
-    border: 0;
-    border-radius: 3px;
-}
-QStatusBar {
-    background: #f2f2f2;
-    border-top: 0;
-}
-QStatusBar QLabel {
-    min-height: 22px;
-    border: 0;
-    border-radius: 3px;
-    padding: 3px 8px;
-    background: #f2f2f2;
-    color: #49454f;
-}
-QMessageBox {
-    background: #f2f2f2;
-}
-QDialog {
-    background: #f2f2f2;
-}
-"""
-
-STYLE_ACCENTS = {
-    "Hot Pink": ("#ff1493", "#ffd6ea"),
-    "Coral": ("#ff6f61", "#ffe0dc"),
-    "Amber": ("#d18b00", "#ffedc2"),
-    "Teal": ("#00897b", "#ccefeb"),
-    "Indigo": ("#5b5fc7", "#e0e0ff"),
-}
-
-
-def material_style(accent="#ff1493", accent_container="#ffd6ea"):
-    return MATERIAL_STYLE.replace("#ff1493", accent).replace(
-        "#ffd6ea",
-        accent_container,
-    )
 
 
 class InstrumentConnectionWorker(QObject):
@@ -316,13 +124,16 @@ class SingleMeasurementWorker(QObject):
     failed = Signal(str)
     finished = Signal()
 
-    def __init__(self, handler, context, approach_sample, parameters, *, overview=False):
+    def __init__(
+        self, handler, context, approach_sample, parameters, *, overview=False, reference=False
+    ):
         super().__init__()
         self.handler = handler
         self.context = context
         self.approach_sample = approach_sample
         self.parameters = parameters
         self.overview = overview
+        self.reference = reference
 
     @Slot()
     def run(self):
@@ -333,11 +144,13 @@ class SingleMeasurementWorker(QObject):
                 raise ConnectionError("Instrument is not connected.")
 
             default_parameters = self.context.Logic.DefaultScanParameters.Spawn()
+            custom_scan = self.overview or self.reference
+            label = "Reference" if self.reference else "Overview" if self.overview else "Single"
             mirror_position = (
-                self.parameters.mirror_position if self.overview
+                self.parameters.mirror_position if custom_scan
                 else self.parameters.ifg_start_pos
             )
-            scan_name = f"{'Overview' if self.overview else 'Single'}_WL_{mirror_position:.3f}_um"
+            scan_name = f"{label}_WL_{mirror_position:.3f}_um"
             scan_parameters = dict(
                 Name=scan_name,
                 PhysicalOffsetX=self.parameters.scanner_position_x,
@@ -346,15 +159,15 @@ class SingleMeasurementWorker(QObject):
                 PhysicalSizeY=self.parameters.scan_area_y,
                 TargetResolutionWidth=self.parameters.pixel_area_x,
                 TargetResolutionHeight=self.parameters.pixel_area_y,
-                Angle=math.radians(self.parameters.rotation) if self.overview else self.parameters.rotation,
+                Angle=math.radians(self.parameters.rotation) if custom_scan else self.parameters.rotation,
                 TargetMillisecondsPerPixel=self.parameters.integration_time,
                 LaserSourceTargetWavelength=default_parameters.LaserSourceTargetWavelength,
             )
             scan_module = getattr(self.handler, "scan", None)
-            if not self.overview and scan_module is None:
+            if not custom_scan and scan_module is None:
                 from nea_tools.logic import scan as scan_module
 
-            if not self.overview and hasattr(scan_module, "Whitelight"):
+            if not custom_scan and hasattr(scan_module, "Whitelight"):
                 measurement = scan_module.Whitelight(
                     PhysicalRangeM=(mirror_position, mirror_position),
                     **scan_parameters,
@@ -373,8 +186,9 @@ class SingleMeasurementWorker(QObject):
             with measurement as white_light:
                 white_light.scan()
                 white_light.wait_for_scan()
-                if self.overview and not white_light.is_completed:
-                    raise RuntimeError("Overview Map scan did not complete.")
+                if custom_scan and not white_light.is_completed:
+                    name = "Reference" if self.reference else "Overview Map"
+                    raise RuntimeError(f"{name} scan did not complete.")
                 data = white_light.data
 
             if not data:
@@ -417,6 +231,7 @@ class ImagePreview(QWidget):
 
     mouse_position_changed = Signal(str)
     scan_region_selected = Signal(object)
+    reference_area_deleted = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -424,6 +239,10 @@ class ImagePreview(QWidget):
         self.parameters = StepScanParameters()
         self.image = None
         self.image_channel = ""
+        self.theme_background = QColor("#1e1e1e")
+        self.theme_text = QColor("#cccccc")
+        self.axis_color = QColor("#a6a6a6")
+        self.axis_line_color = QColor("#737373")
         self.tip_position = QPointF(50.0, 50.0)
         self.tip_marker_scale = 1.0
         self.active_tool = "point"
@@ -439,6 +258,13 @@ class ImagePreview(QWidget):
         self.setMouseTracking(True)
         self.setMinimumSize(520, 420)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    def set_theme_colors(self, colors):
+        self.theme_background = QColor(colors["background"])
+        self.theme_text = QColor(colors["text"])
+        self.axis_color = QColor(colors["axis"])
+        self.axis_line_color = QColor(colors["axis_line"])
+        self.update()
 
     def set_parameters(self, parameters):
         self.parameters = parameters
@@ -727,14 +553,18 @@ class ImagePreview(QWidget):
     def delete_selected_overlay(self):
         if self.selected_overlay is None:
             return
+        reference_deleted = False
         if 0 <= self.selected_overlay < len(self.overlays):
             if self.overlays[self.selected_overlay] is self.reference_overlay:
                 self.reference_overlay = None
+                reference_deleted = True
             del self.overlays[self.selected_overlay]
         self.selected_overlay = None
         self.drag_mode = None
         self.drawing_overlay = None
         self.update()
+        if reference_deleted:
+            self.reference_area_deleted.emit()
 
     def set_reference_area(self, parameters):
         if self.reference_overlay is None:
@@ -894,13 +724,13 @@ class ImagePreview(QWidget):
         apply_spacing()
 
     def _draw_axes(self, painter, canvas):
-        painter.setPen(QPen(QColor("#334155"), 1))
+        painter.setPen(QPen(self.axis_line_color, 1))
         painter.drawLine(canvas.left(), canvas.bottom(), canvas.right(), canvas.bottom())
         painter.drawLine(canvas.left(), canvas.top(), canvas.left(), canvas.bottom())
 
         x_min, x_max, y_min, y_max = self._physical_bounds()
         tick_count = 5
-        painter.setPen(QColor("#475569"))
+        painter.setPen(self.axis_color)
         for index in range(tick_count):
             t = index / (tick_count - 1)
             x = canvas.left() + canvas.width() * t
@@ -1006,12 +836,14 @@ class ImagePreview(QWidget):
 
         canvas = self._canvas_rect()
 
-        painter.fillRect(self.rect(), QColor("#f2f2f2"))
-        painter.fillRect(canvas, QColor("#f2f2f2"))
+        painter.fillRect(self.rect(), self.theme_background)
+        painter.fillRect(canvas, self.theme_background)
         if self.image is not None:
             painter.drawImage(canvas, self.image)
 
-        grid_pen = QPen(QColor(255, 255, 255, 34), 1)
+        grid_value = 0 if self.image is None and self.theme_background.lightness() > 127 else 255
+        grid_color = QColor(grid_value, grid_value, grid_value, 34)
+        grid_pen = QPen(grid_color, 1)
         painter.setPen(grid_pen)
         grid_count = 10
         for index in range(1, grid_count):
@@ -1028,7 +860,7 @@ class ImagePreview(QWidget):
         if self.selected_overlay is not None:
             self._draw_delete_x(painter)
 
-        painter.setPen(QColor("#e5e7eb"))
+        painter.setPen(self.theme_text)
         painter.drawText(
             canvas.adjusted(14, 14, -14, -14),
             Qt.AlignTop | Qt.AlignLeft,
@@ -1245,17 +1077,25 @@ class ParameterPanel(QWidget):
         self.setLocale(QLocale.c())
         self._updating = False
         self._lock_syncing = False
+        self._lock_buttons = []
+        self._theme_colors = THEMES["Dark"]
         self.overview_map_parameters = WhiteLightScanParameters()
-        self.reference_area_parameters = BasicScanParameters()
+        self._reference_settings = WhiteLightScanParameters()
+        self.reference_area_parameters = None
         self.step_scan_parameters = StepScanParameters()
         self._build_ui()
         self._load_parameters()
         self._connect_signals()
         self.parameters = self.current_parameters()
 
+    def set_theme_colors(self, colors):
+        self._theme_colors = colors
+        for button in self._lock_buttons:
+            button.setIcon(self._lock_icon(button.isChecked()))
+
     def _build_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setContentsMargins(8, 12, 8, 12)
         layout.setSpacing(10)
 
         self.tabs = QTabWidget()
@@ -1464,26 +1304,33 @@ class ParameterPanel(QWidget):
         self.drift_reference_pixel_area_y = self._int_spin(0, 1000)
         self.drift_reference_integration_time = self._integration_time_combo()
         self.drift_reference_rotation = self._float_spin(0.0, 360.0, decimals=1)
+        self.drift_reference_mirror_position = self._float_spin(0.0, 800.0, decimals=2)
 
+        self.reference_position_fields = self._pair_widget(
+            self.drift_reference_position_x, self.drift_reference_position_y, "um",
+            lock_button=self.drift_reference_position_lock,
+        )
+        self.reference_area_fields = self._pair_widget(
+            self.drift_reference_scan_area_x, self.drift_reference_scan_area_y, "um",
+            lock_button=self.drift_reference_scan_area_lock,
+        )
         fields = [
             ("Reference area", self.drift_reference_area),
             ("Drift image", self.drift_reference_image),
-            ("Scanner position", self._pair_widget(
-                self.drift_reference_position_x, self.drift_reference_position_y, "um",
-                lock_button=self.drift_reference_position_lock,
-            )),
-            ("Scan area", self._pair_widget(
-                self.drift_reference_scan_area_x, self.drift_reference_scan_area_y, "um",
-                lock_button=self.drift_reference_scan_area_lock,
-            )),
+            ("Scanner position", self.reference_position_fields),
+            ("Scan area", self.reference_area_fields),
             ("Pixel area", self._pair_widget(
                 self.drift_reference_pixel_area_x, self.drift_reference_pixel_area_y, "px"
             )),
             ("Integration time", self._unit_widget(self.drift_reference_integration_time, "ms")),
             ("Rotation", self._unit_widget(self.drift_reference_rotation, "deg")),
+            ("Mirror position", self._unit_widget(self.drift_reference_mirror_position, "um")),
         ]
         for label, field in fields:
             form.addRow(label, field)
+
+        self.reference_start_button = QPushButton("Start")
+        form.addRow(self.reference_start_button)
 
         return group
 
@@ -1556,13 +1403,13 @@ class ParameterPanel(QWidget):
         minus = QToolButton()
         minus.setText("-")
         minus.setToolTip("Decrease")
-        minus.setFixedSize(30, 30)
+        minus.setFixedSize(24, 30)
         minus.clicked.connect(lambda checked=False, control=control: self.step_control(control, -1))
 
         plus = QToolButton()
         plus.setText("+")
         plus.setToolTip("Increase")
-        plus.setFixedSize(30, 30)
+        plus.setFixedSize(24, 30)
         # plus.setFixedSize(24, button_height)
         plus.clicked.connect(lambda checked=False, control=control: self.step_control(control, 1))
 
@@ -1576,8 +1423,8 @@ class ParameterPanel(QWidget):
         pixmap.fill(Qt.transparent)
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(QPen(QColor("#1d1b20"), 1.8))
-        painter.setBrush(QColor("#ffd6ea") if locked else Qt.NoBrush)
+        painter.setPen(QPen(QColor(self._theme_colors["text"]), 1.8))
+        painter.setBrush(QColor(self._theme_colors["status_background"]) if locked else Qt.NoBrush)
 
         painter.drawRoundedRect(QRectF(5, 9, 12, 9), 2, 2)
         if locked:
@@ -1605,12 +1452,15 @@ class ParameterPanel(QWidget):
         widget = QWidget()
         layout = QHBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
+        layout.setSpacing(4)
+        first.setFixedWidth(PAIR_INPUT_WIDTH)
+        second.setFixedWidth(PAIR_INPUT_WIDTH)
         separator = QLabel("x")
         separator.setAlignment(Qt.AlignCenter)
 
         if lock_button is None:
             lock_button = QToolButton()
+        self._lock_buttons.append(lock_button)
         lock_button.setCheckable(True)
         lock_button.setIcon(self._lock_icon(False))
         lock_button.setIconSize(QPixmap(22, 22).size())
@@ -1650,7 +1500,7 @@ class ParameterPanel(QWidget):
     def _load_parameters(self):
         self._updating = True
         overview = self.overview_map_parameters
-        reference = self.reference_area_parameters
+        reference = self._reference_settings
         step = self.step_scan_parameters
         self.purge_delay.setValue(step.purge_delay)
         self.scanner_position_x.setValue(overview.scanner_position_x)
@@ -1678,23 +1528,41 @@ class ParameterPanel(QWidget):
 
         self.rotation.setValue(overview.rotation)
         self.mirror_position.setValue(overview.mirror_position)
-        self.drift_reference_position_x.setValue(reference.scanner_position_x)
-        self.drift_reference_position_y.setValue(reference.scanner_position_y)
-        self.drift_reference_scan_area_x.setValue(reference.scan_area_x)
-        self.drift_reference_scan_area_y.setValue(reference.scan_area_y)
         self.drift_reference_pixel_area_x.setValue(reference.pixel_area_x)
         self.drift_reference_pixel_area_y.setValue(reference.pixel_area_y)
         self.drift_reference_rotation.setValue(reference.rotation)
+        self.drift_reference_mirror_position.setValue(reference.mirror_position)
         self.ifg_start_pos.setValue(step.ifg_start_pos)
         self.ifg_end_pos.setValue(step.ifg_end_pos)
         self.num_scans.setValue(step.num_scans)
         self.restart_ifg_start_pos.setValue(step.restart_ifg_start_pos)
         self.restart_ifg_end_pos.setValue(step.restart_ifg_end_pos)
+        self.clear_reference_area()
         self._updating = False
+
+    def clear_reference_area(self):
+        self.reference_area_parameters = None
+        for fields in (self.reference_position_fields, self.reference_area_fields):
+            fields.setEnabled(False)
+        for button in (self.drift_reference_position_lock, self.drift_reference_scan_area_lock):
+            button.setChecked(False)
+            button.setIcon(self._lock_icon(False))
+            button.setToolTip("Lock X/Y values")
+        for control in (
+            self.drift_reference_position_x, self.drift_reference_position_y,
+            self.drift_reference_scan_area_x, self.drift_reference_scan_area_y,
+        ):
+            was_blocked = control.blockSignals(True)
+            try:
+                control.setMinimum(-1)
+                control.setSpecialValueText("Not set")
+                control.setValue(-1)
+            finally:
+                control.blockSignals(was_blocked)
 
     def _connect_signals(self):
         overview = self.overview_map_parameters
-        reference = self.reference_area_parameters
+        reference = self._reference_settings
         step = self.step_scan_parameters
         controls = [
             (self.scanner_position_x, overview, "scanner_position_x", True),
@@ -1714,6 +1582,7 @@ class ParameterPanel(QWidget):
             (self.drift_reference_pixel_area_y, reference, "pixel_area_y", False),
             (self.drift_reference_integration_time, reference, "integration_time", False),
             (self.drift_reference_rotation, reference, "rotation", False),
+            (self.drift_reference_mirror_position, reference, "mirror_position", False),
             (self.purge_delay, step, "purge_delay", True),
             (self.ifg_start_pos, step, "ifg_start_pos", True),
             (self.ifg_end_pos, step, "ifg_end_pos", True),
@@ -1769,9 +1638,16 @@ class StepScanGui(QMainWindow):
         self.setLocale(QLocale.c())
         self.setWindowTitle("Step Scan GUI")
         self.resize(1180, 760)
-        self.accent_name = "Hot Pink"
-        self.accent_color, self.accent_container = STYLE_ACCENTS[self.accent_name]
-        self.setStyleSheet(material_style(self.accent_color, self.accent_container))
+        self.theme_name = "Dark"
+        self.theme_colors = THEMES[self.theme_name]
+        self.accent_name = "Blue"
+        self.accent_color, _, self.accent_container = STYLE_ACCENTS[self.accent_name]
+        self.setStyleSheet(
+            material_style(
+                self.accent_color, self.accent_container, self.theme_name,
+                STYLE_ACCENTS[self.accent_name][2],
+            )
+        )
         self.handler = None
         self.context = None
         self.nea = None
@@ -1785,6 +1661,7 @@ class StepScanGui(QMainWindow):
         self._measurement_thread = None
         self._measurement_worker = None
         self._measurement_label = "Measure Single"
+        self._measurement_parameters = None
         self._image_channels = {}
         self.overlay_tool_buttons = {}
         self._build_menu()
@@ -1809,6 +1686,9 @@ class StepScanGui(QMainWindow):
         menu.addAction(self.disconnect_action)
         menu.addSeparator()
         menu.addAction(self.save_parameters_action)
+        self.theme_action = QAction("Light theme", self)
+        self.theme_action.triggered.connect(self._toggle_theme)
+        menu.addAction(self.theme_action)
         self.style_menu = menu.addMenu("Style")
         self.style_actions = {}
         for name, colors in STYLE_ACCENTS.items():
@@ -1823,15 +1703,18 @@ class StepScanGui(QMainWindow):
 
     def _build_ui(self):
         self.parameter_panel = ParameterPanel()
+        self.parameter_panel.set_theme_colors(self.theme_colors)
         self.parameter_panel.scan_start_button.clicked.connect(self.start_overview_map)
+        self.parameter_panel.reference_start_button.clicked.connect(self.start_reference_scan)
         self.overview_map_parameters = self.parameter_panel.overview_map_parameters
-        self.reference_area_parameters = self.parameter_panel.reference_area_parameters
         self.step_scan_parameters = self.parameter_panel.step_scan_parameters
         self._updating_reference_area = False
         self.image_preview = ImagePreview()
+        self.image_preview.set_theme_colors(self.theme_colors)
         self.parameter_panel.parameters_changed.connect(self.image_preview.set_parameters)
         self.parameter_panel.active_tab_changed.connect(self._update_overlay_tools_state)
         self.image_preview.scan_region_selected.connect(self._reference_area_selected)
+        self.image_preview.reference_area_deleted.connect(self.parameter_panel.clear_reference_area)
         self.image_preview.set_tip_marker_scale(0.5)
         for control in (
             self.parameter_panel.drift_reference_position_x,
@@ -1854,10 +1737,6 @@ class StepScanGui(QMainWindow):
         left_layout.addWidget(parameter_scroll)
         left_layout.addWidget(controls)
 
-        separator = QFrame()
-        separator.setFrameShape(QFrame.VLine)
-        separator.setFrameShadow(QFrame.Sunken)
-
         self.overlay_toolbar = self._build_overlay_toolbar()
 
         image_panel = QWidget()
@@ -1878,18 +1757,23 @@ class StepScanGui(QMainWindow):
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
         main_layout.addWidget(left_panel, 0, 0)
-        main_layout.addWidget(separator, 0, 1)
-        main_layout.addWidget(image_panel, 0, 2)
-        main_layout.addWidget(self.overlay_toolbar, 0, 3)
+        main_layout.addWidget(image_panel, 0, 1)
+        main_layout.addWidget(self.overlay_toolbar, 0, 2)
         main_layout.setColumnMinimumWidth(0, 360)
-        main_layout.setColumnMinimumWidth(3, 58)
+        main_layout.setColumnMinimumWidth(2, 58)
         main_layout.setColumnStretch(0, 0)
-        main_layout.setColumnStretch(2, 1)
-        main_layout.setColumnStretch(3, 0)
+        main_layout.setColumnStretch(1, 1)
+        main_layout.setColumnStretch(2, 0)
 
         container = QWidget()
         container.setLayout(main_layout)
         self.setCentralWidget(container)
+
+        scroll_width = parameter_scroll.style().pixelMetric(QStyle.PM_ScrollBarExtent)
+        left_panel.setFixedWidth(max(
+            LEFT_PANEL_WIDTH,
+            self.parameter_panel.minimumSizeHint().width() + scroll_width + 8,
+        ))
 
         self._build_status_bar()
         self.image_preview.mouse_position_changed.connect(self.position_status.setText)
@@ -1904,13 +1788,19 @@ class StepScanGui(QMainWindow):
             (panel.drift_reference_scan_area_x, parameters.scan_area_x),
             (panel.drift_reference_scan_area_y, parameters.scan_area_y),
         )
-        if any(value < control.minimum() or value > control.maximum() for control, value in values):
+        if any(value < 0 or value > control.maximum() for control, value in values):
             self.statusBar().showMessage("Reference area is outside the permitted control range.", 5000)
             self.image_preview.reject_reference_area()
             return
         if any(float(f"{value:.{control.decimals()}f}") == 0 for control, value in values[2:]):
             self.statusBar().showMessage("Reference area is too small for the control precision.", 5000)
             self.image_preview.reject_reference_area()
+            return
+        preview = self.image_preview
+        if (
+            preview.selected_overlay is None
+            or preview.overlays[preview.selected_overlay]["type"] != "scan_region"
+        ):
             return
 
         self._updating_reference_area = True
@@ -1924,10 +1814,19 @@ class StepScanGui(QMainWindow):
                     lock.click()
 
             for control, value in values:
+                control.setSpecialValueText("")
+                control.setMinimum(0)
                 control.setValue(value)
+            for name, (control, _) in zip(
+                ("scanner_position_x", "scanner_position_y", "scan_area_x", "scan_area_y"),
+                values,
+            ):
+                setattr(panel._reference_settings, name, control.value())
+            panel.reference_area_parameters = panel._reference_settings
+            panel.reference_position_fields.setEnabled(True)
+            panel.reference_area_fields.setEnabled(True)
         finally:
             self._updating_reference_area = False
-        preview = self.image_preview
         newly_drawn = (
             preview.drawing_overlay is not None
             and preview.selected_overlay is not None
@@ -1938,8 +1837,12 @@ class StepScanGui(QMainWindow):
             self._update_overlay_tools_state(panel.active_tab_name())
 
     def _reference_controls_changed(self):
-        if not self._updating_reference_area:
+        if not self._updating_reference_area and self.reference_area_parameters is not None:
             self.image_preview.set_reference_area(self.reference_area_parameters)
+
+    @property
+    def reference_area_parameters(self):
+        return self.parameter_panel.reference_area_parameters
 
     def _build_overlay_toolbar(self):
         panel = QFrame()
@@ -1996,36 +1899,62 @@ class StepScanGui(QMainWindow):
         self.image_preview.set_active_tool("point")
         self.overlay_tool_buttons["point"].setChecked(True)
 
-    def _set_accent(self, name):
-        self.accent_name = name
-        self.accent_color, self.accent_container = STYLE_ACCENTS[name]
-        self.setStyleSheet(material_style(self.accent_color, self.accent_container))
+    def _toggle_theme(self):
+        self.theme_name = "Light" if self.theme_name == "Dark" else "Dark"
+        self.theme_action.setText(
+            "Dark theme" if self.theme_name == "Light" else "Light theme"
+        )
+        self._apply_theme()
 
+    def _apply_theme(self):
+        self.theme_colors = THEMES[self.theme_name]
+        self.accent_color, light_container, dark_container = STYLE_ACCENTS[self.accent_name]
+        self.accent_container = (
+            dark_container if self.theme_name == "Dark" else light_container
+        )
+        self.setStyleSheet(
+            material_style(
+                self.accent_color, self.accent_container, self.theme_name, dark_container
+            )
+        )
+
+        if hasattr(self, "image_preview"):
+            self.image_preview.set_theme_colors(self.theme_colors)
+        if hasattr(self, "parameter_panel"):
+            self.parameter_panel.set_theme_colors(self.theme_colors)
         if hasattr(self, "style_actions"):
             for action_name, action in self.style_actions.items():
-                action.setChecked(action_name == name)
+                action.setIcon(self._color_swatch_icon(STYLE_ACCENTS[action_name][0]))
+                action.setChecked(action_name == self.accent_name)
 
-        self.connect_action.setIcon(self._material_icon("connect"))
-        self.disconnect_action.setIcon(self._material_icon("disconnect"))
-        self.save_parameters_action.setIcon(self._material_icon("save"))
-        self.quit_action.setIcon(self._material_icon("quit"))
+        if hasattr(self, "connect_action"):
+            self.connect_action.setIcon(self._material_icon("connect"))
+            self.disconnect_action.setIcon(self._material_icon("disconnect"))
+            self.save_parameters_action.setIcon(self._material_icon("save"))
+            self.quit_action.setIcon(self._material_icon("quit"))
 
         if hasattr(self, "get_image_button"):
-            self.get_image_button.setIcon(self._material_icon("measure"))
+            self.get_image_button.setIcon(self._material_icon("measure", color="#ffffff"))
             self.start_sequence_button.setIcon(self._material_icon("play"))
 
-        for tool, button in self.overlay_tool_buttons.items():
-            button.setIcon(self._overlay_tool_icon(tool))
-        self.parameter_panel.drift_reference_area.setIcon(
-            self._overlay_tool_icon("scan_region")
-        )
+        if hasattr(self, "overlay_tool_buttons"):
+            for tool, button in self.overlay_tool_buttons.items():
+                button.setIcon(self._overlay_tool_icon(tool))
+        if hasattr(self, "parameter_panel"):
+            self.parameter_panel.drift_reference_area.setIcon(
+                self._overlay_tool_icon("scan_region")
+            )
+
+    def _set_accent(self, name):
+        self.accent_name = name
+        self._apply_theme()
 
     def _color_swatch_icon(self, color):
         pixmap = QPixmap(18, 18)
         pixmap.fill(Qt.transparent)
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(QPen(QColor("#1d1b20"), 1))
+        painter.setPen(QPen(QColor(self.theme_colors["text"]), 1))
         painter.setBrush(QColor(color))
         painter.drawRoundedRect(QRectF(2, 2, 14, 14), 3, 3)
         painter.end()
@@ -2037,7 +1966,7 @@ class StepScanGui(QMainWindow):
 
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(QPen(QColor("#0f172a"), 2))
+        painter.setPen(QPen(QColor(self.theme_colors["text"]), 2))
         painter.setBrush(Qt.NoBrush)
 
         if tool == "point":
@@ -2064,7 +1993,7 @@ class StepScanGui(QMainWindow):
             for point in (QPointF(14, 10), QPointF(10, 14), QPointF(14, 14), QPointF(18, 14), QPointF(14, 18)):
                 painter.drawEllipse(point, 1.8, 1.8)
         elif tool == "paint":
-            painter.setPen(QPen(QColor("#0f172a"), 1))
+            painter.setPen(QPen(QColor(self.theme_colors["text"]), 1))
             for value in (8, 14, 20):
                 painter.drawLine(QPointF(6, value), QPointF(22, value))
                 painter.drawLine(QPointF(value, 6), QPointF(value, 22))
@@ -2164,7 +2093,7 @@ class StepScanGui(QMainWindow):
 
         self.get_image_button = QPushButton("Measure Single")
         self.get_image_button.setObjectName("measureButton")
-        self.get_image_button.setIcon(self._material_icon("measure"))
+        self.get_image_button.setIcon(self._material_icon("measure", color="#ffffff"))
         self.start_sequence_button = QPushButton("Start Sequence")
         self.start_sequence_button.setIcon(self._material_icon("play"))
 
@@ -2182,8 +2111,20 @@ class StepScanGui(QMainWindow):
     def start_overview_map(self):
         self._start_measurement(replace(self.overview_map_parameters), overview=True)
 
-    def _start_measurement(self, parameters, *, overview=False):
-        label = "Overview Map" if overview else "Measure Single"
+    def start_reference_scan(self):
+        reference = self.reference_area_parameters
+        if reference is None:
+            self.status_field_4.setText("Draw a reference rectangle first")
+            QMessageBox.warning(self, "Reference", "Draw a rectangle to define the reference scan first.")
+            return
+        if reference.scan_area_x <= 0 or reference.scan_area_y <= 0:
+            self.status_field_4.setText("Invalid reference area")
+            QMessageBox.warning(self, "Reference", "Reference scan area must be greater than zero.")
+            return
+        self._start_measurement(replace(reference), reference=True)
+
+    def _start_measurement(self, parameters, *, overview=False, reference=False):
+        label = "Reference" if reference else "Overview Map" if overview else "Measure Single"
         if not self.connected:
             self.status_field_4.setText("Connect first")
             QMessageBox.warning(self, label, "Connect to the instrument first.")
@@ -2196,6 +2137,7 @@ class StepScanGui(QMainWindow):
             return
 
         self._measurement_label = label
+        self._measurement_parameters = parameters
         self.status_field_2.setText(
             f"Measuring: {parameters.pixel_area_x} x {parameters.pixel_area_y} px"
         )
@@ -2203,6 +2145,7 @@ class StepScanGui(QMainWindow):
         self.status_field_4.setText(f"{label} running")
         self.get_image_button.setEnabled(False)
         self.parameter_panel.scan_start_button.setEnabled(False)
+        self.parameter_panel.reference_start_button.setEnabled(False)
         self.start_sequence_button.setEnabled(False)
         self.connect_action.setEnabled(False)
         self.disconnect_action.setEnabled(False)
@@ -2215,6 +2158,7 @@ class StepScanGui(QMainWindow):
             self.approach_sample,
             parameters,
             overview=overview,
+            reference=reference,
         )
         self._measurement_worker.moveToThread(self._measurement_thread)
         self._measurement_thread.started.connect(self._measurement_worker.run)
@@ -2236,6 +2180,20 @@ class StepScanGui(QMainWindow):
                 selected_channel if selected_channel in image_data else next(iter(image_data))
             )
             self.image_preview.set_image_data(image_data[channel], channel)
+            if self._measurement_parameters is not None:
+                scanned = self._measurement_parameters
+                self.image_preview.set_parameters(replace(
+                    self.parameter_panel.current_parameters(),
+                    scanner_position_x=scanned.scanner_position_x,
+                    scanner_position_y=scanned.scanner_position_y,
+                    scan_area_x=scanned.scan_area_x,
+                    scan_area_y=scanned.scan_area_y,
+                    pixel_area_x=scanned.pixel_area_x,
+                    pixel_area_y=scanned.pixel_area_y,
+                    integration_time=scanned.integration_time,
+                    rotation=scanned.rotation,
+                    mirror_position=scanned.mirror_position,
+                ))
         except Exception as error:
             self.status_field_4.setText("Preview failed")
             QMessageBox.warning(self, "Preview failed", str(error))
@@ -2283,6 +2241,7 @@ class StepScanGui(QMainWindow):
         self._measurement_worker = None
         self.get_image_button.setEnabled(True)
         self.parameter_panel.scan_start_button.setEnabled(True)
+        self.parameter_panel.reference_start_button.setEnabled(True)
         self.start_sequence_button.setEnabled(True)
         self.connect_action.setEnabled(not self.connected)
         self.disconnect_action.setEnabled(self.connected)
