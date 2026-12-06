@@ -27,7 +27,7 @@ DRIFT_IMAGE = "M1A"
 # In[2]:
 
 
-from TL_measurement import TLHandler
+from Scripts.TL_measurement import TLHandler
 import numpy as np
 import os
 import asyncio

@@ -339,7 +339,7 @@ class InstrumentConnectionWorker(QObject):
             import nest_asyncio
 
             _import_nea_tools()
-            from TL_measurement import TLHandler
+            from Scripts.TL_measurement import TLHandler
 
             try:
                 loop = asyncio.get_event_loop()
