@@ -226,12 +226,18 @@ class StepScanParameters(WhiteLightScanParameters):
     restart_ifg_end_pos: float = 0.0
 
 
+DEFAULT_VIEW_SIZE_UM = 5.0
+MIN_VIEW_SIZE_UM = 0.05
+MAX_VIEW_SIZE_UM = 100.0
+
+
 class ImagePreview(QWidget):
     """Image panel with physical axes and editable measurement overlays."""
 
     mouse_position_changed = Signal(str)
     scan_region_selected = Signal(object)
     reference_area_deleted = Signal()
+    overlay_drawn = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -245,7 +251,8 @@ class ImagePreview(QWidget):
         self.axis_line_color = QColor("#737373")
         self.tip_position = QPointF(50.0, 50.0)
         self.tip_marker_scale = 1.0
-        self.active_tool = "point"
+        self.active_tool = None
+        self.sticky_tool = False
         self.overlay_editing_enabled = False
         self.reference_editing_enabled = False
         self.overlays = []
@@ -255,6 +262,9 @@ class ImagePreview(QWidget):
         self.drag_anchor = None
         self.drag_original = None
         self.drawing_overlay = None
+        self.view_center = QPointF(50.0, 50.0)
+        self.view_size = DEFAULT_VIEW_SIZE_UM
+        self.pan_last = None
         self.setMouseTracking(True)
         self.setMinimumSize(520, 420)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -322,7 +332,12 @@ class ImagePreview(QWidget):
         self.selected_overlay = None
         self.drag_mode = None
         self.drawing_overlay = None
+        self.sticky_tool = False
         self.update()
+
+    def _finish_tool(self):
+        if not self.sticky_tool:
+            self.active_tool = None
 
     def set_overlay_editing_enabled(self, enabled):
         self.overlay_editing_enabled = enabled
@@ -334,30 +349,44 @@ class ImagePreview(QWidget):
 
     def _canvas_rect(self):
         available = QRectF(72, 24, self.width() - 100, self.height() - 78)
-        scan_w = max(self.parameters.scan_area_x, 1e-9)
-        scan_h = max(self.parameters.scan_area_y, 1e-9)
-        aspect = scan_w / scan_h
-
-        if available.width() / max(available.height(), 1e-9) > aspect:
-            height = available.height()
-            width = height * aspect
-        else:
-            width = available.width()
-            height = width / aspect
-
-        left = available.left() + (available.width() - width) / 2.0
-        top = available.top() + (available.height() - height) / 2.0
-        return QRectF(left, top, width, height)
+        side = max(min(available.width(), available.height()), 1.0)
+        left = available.left() + (available.width() - side) / 2.0
+        top = available.top() + (available.height() - side) / 2.0
+        return QRectF(left, top, side, side)
 
     def _physical_bounds(self):
-        x_half = self.parameters.scan_area_x / 2.0
-        y_half = self.parameters.scan_area_y / 2.0
+        half = self.view_size / 2.0
         return (
-            self.parameters.scanner_position_x - x_half,
-            self.parameters.scanner_position_x + x_half,
-            self.parameters.scanner_position_y - y_half,
-            self.parameters.scanner_position_y + y_half,
+            self.view_center.x() - half,
+            self.view_center.x() + half,
+            self.view_center.y() - half,
+            self.view_center.y() + half,
         )
+
+    def _clamp_view(self):
+        half = self.view_size / 2.0
+        self.view_center = QPointF(
+            min(max(self.view_center.x(), half), MAX_VIEW_SIZE_UM - half),
+            min(max(self.view_center.y(), half), MAX_VIEW_SIZE_UM - half),
+        )
+
+    def reset_view(self):
+        self.view_center = QPointF(50.0, 50.0)
+        self.view_size = DEFAULT_VIEW_SIZE_UM
+        self.update()
+
+    def zoom_view(self, factor, anchor=None):
+        new_size = min(max(self.view_size * factor, MIN_VIEW_SIZE_UM), MAX_VIEW_SIZE_UM)
+        factor = new_size / self.view_size
+        if anchor is None:
+            anchor = self.view_center
+        self.view_center = QPointF(
+            anchor.x() + (self.view_center.x() - anchor.x()) * factor,
+            anchor.y() + (self.view_center.y() - anchor.y()) * factor,
+        )
+        self.view_size = new_size
+        self._clamp_view()
+        self.update()
 
     def _screen_to_phys(self, point):
         canvas = self._canvas_rect()
@@ -565,6 +594,15 @@ class ImagePreview(QWidget):
         self.update()
         if reference_deleted:
             self.reference_area_deleted.emit()
+
+    def clear_overlays(self):
+        self.overlays = [
+            overlay for overlay in self.overlays if overlay is self.reference_overlay
+        ]
+        self.selected_overlay = None
+        self.drag_mode = None
+        self.drawing_overlay = None
+        self.update()
 
     def set_reference_area(self, parameters):
         if self.reference_overlay is None:
@@ -838,8 +876,21 @@ class ImagePreview(QWidget):
 
         painter.fillRect(self.rect(), self.theme_background)
         painter.fillRect(canvas, self.theme_background)
+        painter.save()
+        painter.setClipRect(canvas)
         if self.image is not None:
-            painter.drawImage(canvas, self.image)
+            x_half = self.parameters.scan_area_x / 2.0
+            y_half = self.parameters.scan_area_y / 2.0
+            top_left = self._phys_to_screen(QPointF(
+                self.parameters.scanner_position_x - x_half,
+                self.parameters.scanner_position_y + y_half,
+            ))
+            bottom_right = self._phys_to_screen(QPointF(
+                self.parameters.scanner_position_x + x_half,
+                self.parameters.scanner_position_y - y_half,
+            ))
+            painter.drawImage(QRectF(top_left, bottom_right), self.image)
+        painter.restore()
 
         grid_value = 0 if self.image is None and self.theme_background.lightness() > 127 else 255
         grid_color = QColor(grid_value, grid_value, grid_value, 34)
@@ -853,10 +904,13 @@ class ImagePreview(QWidget):
             painter.drawLine(canvas.left(), y, canvas.right(), y)
 
         self._draw_tip_position_marker(painter, canvas)
+        painter.save()
+        painter.setClipRect(canvas.adjusted(-6, -6, 6, 6))
         for index, overlay in enumerate(self.overlays):
             self._draw_overlay(painter, overlay, index == self.selected_overlay)
         if self.drawing_overlay is not None:
             self._draw_overlay(painter, self.drawing_overlay, True)
+        painter.restore()
         if self.selected_overlay is not None:
             self._draw_delete_x(painter)
 
@@ -870,6 +924,17 @@ class ImagePreview(QWidget):
 
     def mouseMoveEvent(self, event):
         canvas = self._canvas_rect()
+        if self.pan_last is not None:
+            scale = self.view_size / canvas.width()
+            delta = event.position() - self.pan_last
+            self.pan_last = event.position()
+            self.view_center = QPointF(
+                self.view_center.x() - delta.x() * scale,
+                self.view_center.y() + delta.y() * scale,
+            )
+            self._clamp_view()
+            self.update()
+            return
         if canvas.contains(event.position()):
             phys = self._screen_to_phys(event.position())
             self.mouse_position_changed.emit(f"x: {phys.x():.2f} um, y: {phys.y():.2f} um")
@@ -904,11 +969,24 @@ class ImagePreview(QWidget):
                 overlay["points"] = [opposite, current]
             self.update()
 
+    def _start_pan(self, position):
+        self.pan_last = position
+        self.setCursor(Qt.ClosedHandCursor)
+
     def mousePressEvent(self, event):
+        if event.button() == Qt.RightButton:
+            self.reset_view()
+            return
+        if event.button() == Qt.MiddleButton:
+            self._start_pan(event.position())
+            return
+        if event.button() != Qt.LeftButton:
+            return
         reference_only = not self.overlay_editing_enabled and self.reference_editing_enabled
         if not self.overlay_editing_enabled and not reference_only:
+            self._start_pan(event.position())
             return
-        if event.button() != Qt.LeftButton or not self._canvas_rect().contains(event.position()):
+        if not self._canvas_rect().contains(event.position()):
             return
 
         if self.selected_overlay is not None and self._selected_delete_rect().contains(event.position()):
@@ -931,6 +1009,7 @@ class ImagePreview(QWidget):
 
         if reference_only:
             self.selected_overlay = None
+            self._start_pan(event.position())
             self.update()
             return
 
@@ -938,14 +1017,22 @@ class ImagePreview(QWidget):
         if self.active_tool == "point":
             self.overlays.append({"type": "point", "points": [phys]})
             self.selected_overlay = len(self.overlays) - 1
+            self._finish_tool()
+            self.overlay_drawn.emit()
             self.update()
         elif self.active_tool in ("line", "rectangle", "ellipse", "scan_region"):
             self.drawing_overlay = {
                 "type": self.active_tool,
                 "points": [phys, QPointF(phys)],
             }
+        else:
+            self._start_pan(event.position())
 
     def mouseReleaseEvent(self, event):
+        if self.pan_last is not None and event.button() in (Qt.LeftButton, Qt.MiddleButton):
+            self.pan_last = None
+            self.unsetCursor()
+            return
         if event.button() != Qt.LeftButton:
             return
 
@@ -959,6 +1046,9 @@ class ImagePreview(QWidget):
                 self.selected_overlay = len(self.overlays) - 1
                 if is_scan_region:
                     self._emit_scan_region(self.drawing_overlay)
+                else:
+                    self._finish_tool()
+                    self.overlay_drawn.emit()
             self.drawing_overlay = None
         elif self.drag_mode is not None and self.selected_overlay is not None:
             overlay = self.overlays[self.selected_overlay]
@@ -1005,36 +1095,39 @@ class ImagePreview(QWidget):
         self._show_spacing_dialog(overlay, event.globalPosition())
 
     def wheelEvent(self, event):
-        if not self.overlay_editing_enabled:
+        if event.angleDelta().y() == 0:
             return
-        if self.selected_overlay is None:
-            return
-        overlay = self.overlays[self.selected_overlay]
-        if overlay["type"] in ("point", "scan_region"):
-            return
-
-        step = 1 if event.angleDelta().y() > 0 else -1
-        if overlay["type"] == "line":
-            length = self._line_length(overlay)
-            current = len(self._generated_points(overlay))
-            maximum = self._point_count_for_length(length, MIN_OVERLAY_SPACING_UM)
-            new_count = max(2, min(maximum, current + step))
-            if new_count > 1 and length > 0:
-                overlay["spacing"] = max(length / (new_count - 1), MIN_OVERLAY_SPACING_UM)
-        else:
-            width, height = self._area_size(overlay)
-            current_x = self._point_count_for_length(width, overlay.get("spacing_x", max(width / 3.0, MIN_OVERLAY_SPACING_UM)))
-            current_y = self._point_count_for_length(height, overlay.get("spacing_y", max(height / 3.0, MIN_OVERLAY_SPACING_UM)))
-            max_x = self._point_count_for_length(width, MIN_OVERLAY_SPACING_UM)
-            max_y = self._point_count_for_length(height, MIN_OVERLAY_SPACING_UM)
-            new_x = max(2, min(max_x, current_x + step))
-            new_y = max(2, min(max_y, current_y + step))
-            if width > 0:
-                overlay["spacing_x"] = max(width / (new_x - 1), MIN_OVERLAY_SPACING_UM)
-            if height > 0:
-                overlay["spacing_y"] = max(height / (new_y - 1), MIN_OVERLAY_SPACING_UM)
-        self.update()
+        canvas = self._canvas_rect()
+        anchor = (
+            self._screen_to_phys(event.position())
+            if canvas.contains(event.position())
+            else None
+        )
+        self.zoom_view(0.95 ** (event.angleDelta().y() / 120.0), anchor)
         event.accept()
+
+
+class OverlayToolButton(QToolButton):
+    double_clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._swallow_release = False
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            super().mouseDoubleClickEvent(event)
+            return
+        self._swallow_release = True
+        self.double_clicked.emit()
+
+    def mouseReleaseEvent(self, event):
+        if self._swallow_release and event.button() == Qt.LeftButton:
+            self._swallow_release = False
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
 
 class NoPopUpQComboBox(QComboBox):
     def __init__(self, parent=None):
@@ -1714,6 +1807,7 @@ class StepScanGui(QMainWindow):
         self.parameter_panel.parameters_changed.connect(self.image_preview.set_parameters)
         self.parameter_panel.active_tab_changed.connect(self._update_overlay_tools_state)
         self.image_preview.scan_region_selected.connect(self._reference_area_selected)
+        self.image_preview.overlay_drawn.connect(self._overlay_drawn)
         self.image_preview.reference_area_deleted.connect(self.parameter_panel.clear_reference_area)
         self.image_preview.set_tip_marker_scale(0.5)
         for control in (
@@ -1865,19 +1959,27 @@ class StepScanGui(QMainWindow):
             ("paint", "Paint 0.05 um grid"),
         ]
         for tool, label in tools:
-            button = QToolButton()
+            button = OverlayToolButton()
             button.setIcon(self._overlay_tool_icon(tool))
             button.setIconSize(QPixmap(28, 28).size())
-            button.setToolTip(label)
+            button.setToolTip(f"{label} (double-click to keep active)")
             button.setCheckable(True)
             button.setToolButtonStyle(Qt.ToolButtonIconOnly)
             button.setFixedSize(42, 42)
-            button.clicked.connect(lambda checked=False, tool=tool: self.image_preview.set_active_tool(tool))
+            button.clicked.connect(lambda checked=False, tool=tool: self._overlay_tool_clicked(tool))
+            button.double_clicked.connect(lambda tool=tool: self._overlay_tool_locked(tool))
             self.overlay_button_group.addButton(button)
             self.overlay_tool_buttons[tool] = button
             layout.addWidget(button)
-            if tool == "point":
-                button.setChecked(True)
+
+        self.clear_overlays_button = QToolButton()
+        self.clear_overlays_button.setIcon(self._overlay_tool_icon("clear"))
+        self.clear_overlays_button.setIconSize(QPixmap(28, 28).size())
+        self.clear_overlays_button.setToolTip("Clear all (keeps the reference area)")
+        self.clear_overlays_button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self.clear_overlays_button.setFixedSize(42, 42)
+        self.clear_overlays_button.clicked.connect(self.image_preview.clear_overlays)
+        layout.addWidget(self.clear_overlays_button)
 
         reference_button = self.parameter_panel.drift_reference_area
         reference_button.setIcon(self._overlay_tool_icon("scan_region"))
@@ -1885,6 +1987,30 @@ class StepScanGui(QMainWindow):
         self.overlay_button_group.addButton(reference_button)
         layout.addStretch(1)
         return panel
+
+    def _overlay_drawn(self):
+        if not self.image_preview.sticky_tool:
+            self._deactivate_overlay_tools()
+
+    def _overlay_tool_clicked(self, tool):
+        preview = self.image_preview
+        if preview.sticky_tool and preview.active_tool == tool:
+            preview.set_active_tool(None)
+            self._deactivate_overlay_tools()
+            return
+        preview.set_active_tool(tool)
+
+    def _overlay_tool_locked(self, tool):
+        self.overlay_tool_buttons[tool].setChecked(True)
+        self.image_preview.set_active_tool(tool)
+        self.image_preview.sticky_tool = True
+
+    def _deactivate_overlay_tools(self):
+        group = self.overlay_button_group
+        group.setExclusive(False)
+        for button in group.buttons():
+            button.setChecked(False)
+        group.setExclusive(True)
 
     def _activate_reference_area(self):
         self.image_preview.set_active_tool("scan_region")
@@ -1896,8 +2022,8 @@ class StepScanGui(QMainWindow):
             self.overlay_toolbar.setEnabled(enabled)
         self.image_preview.reference_editing_enabled = tab_name == "Overview Map"
         self.image_preview.set_overlay_editing_enabled(enabled)
-        self.image_preview.set_active_tool("point")
-        self.overlay_tool_buttons["point"].setChecked(True)
+        self.image_preview.set_active_tool(None)
+        self._deactivate_overlay_tools()
 
     def _toggle_theme(self):
         self.theme_name = "Light" if self.theme_name == "Dark" else "Dark"
@@ -1940,6 +2066,8 @@ class StepScanGui(QMainWindow):
         if hasattr(self, "overlay_tool_buttons"):
             for tool, button in self.overlay_tool_buttons.items():
                 button.setIcon(self._overlay_tool_icon(tool))
+        if hasattr(self, "clear_overlays_button"):
+            self.clear_overlays_button.setIcon(self._overlay_tool_icon("clear"))
         if hasattr(self, "parameter_panel"):
             self.parameter_panel.drift_reference_area.setIcon(
                 self._overlay_tool_icon("scan_region")
@@ -1992,6 +2120,16 @@ class StepScanGui(QMainWindow):
             painter.setBrush(QColor("#f97316"))
             for point in (QPointF(14, 10), QPointF(10, 14), QPointF(14, 14), QPointF(18, 14), QPointF(14, 18)):
                 painter.drawEllipse(point, 1.8, 1.8)
+        elif tool == "clear":
+            painter.drawLine(QPointF(19, 4), QPointF(14, 13))
+            painter.setBrush(QColor(self.accent_color))
+            painter.drawPolygon([
+                QPointF(11, 12), QPointF(17, 15), QPointF(24, 24),
+                QPointF(8, 24), QPointF(8, 16),
+            ])
+            painter.setPen(QPen(QColor(self.theme_colors["text"]), 1))
+            for x in (12, 16, 20):
+                painter.drawLine(QPointF(x, 18), QPointF(x - 1, 24))
         elif tool == "paint":
             painter.setPen(QPen(QColor(self.theme_colors["text"]), 1))
             for value in (8, 14, 20):

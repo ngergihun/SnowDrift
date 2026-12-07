@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QScrollArea
 
@@ -65,10 +65,11 @@ class OverlayToolbarTests(unittest.TestCase):
         self.assertFalse(toolbar.isEnabled())
         self.assertFalse(self.window.image_preview.overlay_editing_enabled)
         tabs.setCurrentIndex(1)
-        self.assertTrue(self.window.overlay_tool_buttons["point"].isChecked())
-        self.assertEqual(self.window.image_preview.active_tool, "point")
+        self.assertFalse(self.window.overlay_tool_buttons["point"].isChecked())
+        self.assertIsNone(self.window.image_preview.active_tool)
 
         preview = self.window.image_preview
+        self.window.overlay_tool_buttons["point"].click()
         QTest.mouseClick(preview, Qt.LeftButton, pos=preview._canvas_rect().center().toPoint())
         self.assertEqual(preview.overlays[-1]["type"], "point")
 
@@ -90,7 +91,7 @@ class OverlayToolbarTests(unittest.TestCase):
         self.assertFalse(self.window.overlay_tool_buttons["point"].isChecked())
         panel.tabs.setCurrentIndex(1)
         self.assertFalse(reference.isChecked())
-        self.assertEqual(self.window.image_preview.active_tool, "point")
+        self.assertIsNone(self.window.image_preview.active_tool)
         self.window.overlay_tool_buttons["line"].click()
         self.assertEqual(self.window.image_preview.active_tool, "line")
         panel.tabs.setCurrentIndex(0)
@@ -105,7 +106,7 @@ class OverlayToolbarTests(unittest.TestCase):
         panel.tabs.setCurrentIndex(1)
         panel.tabs.setCurrentIndex(0)
         self.assertFalse(reference.isChecked())
-        self.assertEqual(self.window.image_preview.active_tool, "point")
+        self.assertIsNone(self.window.image_preview.active_tool)
         self.assertFalse(self.window.image_preview.overlay_editing_enabled)
 
     def test_scan_region_emits_physical_bounds_without_points(self):
@@ -173,8 +174,8 @@ class OverlayToolbarTests(unittest.TestCase):
         self.assertTrue(panel.drift_reference_area.isEnabled())
         self.assertFalse(panel.drift_reference_area.isChecked())
         self.assertFalse(preview.overlay_editing_enabled)
-        self.assertEqual(preview.active_tool, "point")
-        self.assertTrue(self.window.overlay_tool_buttons["point"].isChecked())
+        self.assertIsNone(preview.active_tool)
+        self.assertFalse(self.window.overlay_tool_buttons["point"].isChecked())
         overlay = preview.overlays[-1]
         self.assertEqual(overlay["type"], "scan_region")
         self.assertEqual(preview._generated_points(overlay), [])
@@ -335,6 +336,7 @@ class OverlayToolbarTests(unittest.TestCase):
         panel = self.window.parameter_panel
         preview = self.window.image_preview
         panel.tabs.setCurrentIndex(1)
+        self.window.overlay_tool_buttons["point"].click()
         canvas = preview._canvas_rect()
         point_pos = (canvas.topLeft() + type(canvas.topLeft())(
             canvas.width() * 0.1, canvas.height() * 0.1
@@ -373,6 +375,107 @@ class OverlayToolbarTests(unittest.TestCase):
         QTest.mouseRelease(preview, Qt.LeftButton, pos=center + type(center)(20, 20))
         self.assertEqual(panel.reference_area_parameters, reference_before)
 
+    def test_view_defaults_to_5um_and_zoom_is_independent_of_parameters(self):
+        from PySide6.QtGui import QWheelEvent
+
+        panel = self.window.parameter_panel
+        preview = self.window.image_preview
+        self.window.show()
+        self.app.processEvents()
+        x_min, x_max, y_min, y_max = preview._physical_bounds()
+        self.assertAlmostEqual(x_max - x_min, 5.0)
+        self.assertAlmostEqual(y_max - y_min, 5.0)
+        panel.scan_area_x.setValue(20)
+        self.assertAlmostEqual(preview._physical_bounds()[1] - preview._physical_bounds()[0], 5.0)
+        center = preview._canvas_rect().center()
+        wheel = QWheelEvent(
+            center, preview.mapToGlobal(center), QPoint(), QPoint(0, 120),
+            Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False,
+        )
+        self.app.sendEvent(preview, wheel)
+        self.assertAlmostEqual(preview.view_size, 4.75)
+        preview.zoom_view(1e6)
+        self.assertAlmostEqual(preview.view_size, 100.0)
+        self.assertEqual(preview._physical_bounds(), (0.0, 100.0, 0.0, 100.0))
+        preview.reset_view()
+        preview.view_center = QPointF(1.0, 99.0)
+        preview.zoom_view(1.0)
+        self.assertEqual(preview._physical_bounds(), (0.0, 5.0, 95.0, 100.0))
+        preview.reset_view()
+        start = preview._canvas_rect().center().toPoint()
+        QTest.mousePress(preview, Qt.LeftButton, pos=start)
+        QTest.mouseMove(preview, start + type(start)(50, 0))
+        QTest.mouseRelease(preview, Qt.LeftButton, pos=start + type(start)(50, 0))
+        self.assertLess(preview.view_center.x(), 50.0)
+        QTest.mouseClick(preview, Qt.RightButton, pos=start)
+        self.assertAlmostEqual(preview.view_size, 5.0)
+        panel.tabs.setCurrentIndex(1)
+        before = preview.view_center
+        QTest.mousePress(preview, Qt.LeftButton, pos=start)
+        QTest.mouseMove(preview, start + type(start)(50, 0))
+        QTest.mouseRelease(preview, Qt.LeftButton, pos=start + type(start)(50, 0))
+        self.assertNotEqual(preview.view_center, before)
+        QTest.mouseClick(preview, Qt.RightButton, pos=start)
+        self.assertEqual(preview.view_center, QPointF(50.0, 50.0))
+
+    def test_tool_turns_off_after_overlay_is_drawn(self):
+        preview = self.window.image_preview
+        self.window.show()
+        self.window.parameter_panel.tabs.setCurrentIndex(1)
+        self.app.processEvents()
+        canvas = preview._canvas_rect()
+        center = canvas.center().toPoint()
+        self.assertIsNone(preview.active_tool)
+        self.window.overlay_tool_buttons["point"].click()
+        QTest.mouseClick(preview, Qt.LeftButton, pos=center)
+        self.assertIsNone(preview.active_tool)
+        self.assertFalse(self.window.overlay_tool_buttons["point"].isChecked())
+        QTest.mouseClick(preview, Qt.LeftButton, pos=center + type(center)(80, 0))
+        self.assertEqual(len(preview.overlays), 1)
+        self.window.overlay_tool_buttons["line"].click()
+        end = center + type(center)(60, 60)
+        QTest.mousePress(preview, Qt.LeftButton, pos=center + type(center)(0, 60))
+        QTest.mouseMove(preview, end)
+        QTest.mouseRelease(preview, Qt.LeftButton, pos=end)
+        self.assertEqual(len(preview.overlays), 2)
+        self.assertIsNone(preview.active_tool)
+        self.assertFalse(self.window.overlay_tool_buttons["line"].isChecked())
+
+    def test_double_click_keeps_tool_active_until_clicked_again(self):
+        preview = self.window.image_preview
+        self.window.show()
+        self.window.parameter_panel.tabs.setCurrentIndex(1)
+        self.app.processEvents()
+        button = self.window.overlay_tool_buttons["point"]
+        QTest.mouseClick(button, Qt.LeftButton)
+        QTest.mouseDClick(button, Qt.LeftButton)
+        QTest.mouseRelease(button, Qt.LeftButton)
+        self.assertTrue(preview.sticky_tool)
+        self.assertEqual(preview.active_tool, "point")
+        center = preview._canvas_rect().center().toPoint()
+        for dx in (0, 40, 80):
+            QTest.mouseClick(preview, Qt.LeftButton, pos=center + type(center)(dx, 0))
+        self.assertEqual(len(preview.overlays), 3)
+        self.assertEqual(preview.active_tool, "point")
+        self.assertTrue(button.isChecked())
+        QTest.mouseClick(button, Qt.LeftButton)
+        self.assertIsNone(preview.active_tool)
+        self.assertFalse(button.isChecked())
+        self.assertFalse(preview.sticky_tool)
+
+    def test_clear_all_keeps_only_reference_area(self):
+        preview = self.window.image_preview
+        self.window.parameter_panel.tabs.setCurrentIndex(1)
+        preview.overlays = [{"type": "point", "points": [QPointF(1, 1)]}]
+        reference = {"type": "scan_region", "points": [QPointF(0, 0), QPointF(1, 1)]}
+        preview.overlays.append(reference)
+        preview.reference_overlay = reference
+        self.window.clear_overlays_button.click()
+        self.assertEqual(preview.overlays, [reference])
+        preview.reference_overlay = None
+        self.window.clear_overlays_button.click()
+        self.assertEqual(preview.overlays, [])
+
     def test_rejected_new_rectangle_preserves_existing_reference(self):
         panel = self.window.parameter_panel
         preview = self.window.image_preview
@@ -381,6 +484,8 @@ class OverlayToolbarTests(unittest.TestCase):
         panel.scan_area_x.setValue(10)
         panel.scan_area_y.setValue(10)
         panel.drift_reference_area.click()
+        preview.view_center = QPointF(0.0, 0.0)
+        preview.view_size = 10.0
         canvas = preview._canvas_rect()
 
         def draw(x1, x2):
@@ -409,6 +514,7 @@ class OverlayToolbarTests(unittest.TestCase):
         panel = self.window.parameter_panel
         preview = self.window.image_preview
         panel.tabs.setCurrentIndex(1)
+        self.window.overlay_tool_buttons["point"].click()
         center = preview._canvas_rect().center().toPoint()
         QTest.mouseClick(preview, Qt.LeftButton, pos=center)
         self.assertEqual(preview.overlays[0]["type"], "point")
