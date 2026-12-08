@@ -214,11 +214,38 @@ class ImageChannelTests(unittest.TestCase):
         measurement.scan.assert_called_once_with()
         measurement.wait_for_scan.assert_called_once_with()
 
-    def test_overview_start_requires_connection(self):
+    def test_overview_start_without_connection_shows_simulated_gwy_scan(self):
+        panel = self.window.parameter_panel
+        panel.scan_area_x.setValue(3.0)
         with patch("step_scan_app.QMessageBox.warning") as warning:
-            self.window.parameter_panel.scan_start_button.click()
-        warning.assert_called_once()
+            panel.scan_start_button.click()
+        warning.assert_not_called()
         self.assertIsNone(self.window._measurement_thread)
+        data = self.window._image_channels
+        self.assertIn("Z", data)
+        self.assertEqual(data["Z"].shape, (50, 50))
+        measured = self.window.image_preview.image_parameters
+        self.assertAlmostEqual(measured.scanner_position_x, 50.0)
+        self.assertAlmostEqual(measured.scanner_position_y, 50.0)
+        self.assertAlmostEqual(measured.scan_area_x, 1.0)
+        self.assertEqual((measured.pixel_area_x, measured.pixel_area_y), (50, 50))
+        self.assertEqual(
+            measured.integration_time, self.window.overview_map_parameters.integration_time
+        )
+        self.assertEqual(self.window.status_field_4.text(), "Overview Map (simulated) complete")
+
+        preview = self.window.image_preview
+        self.assertEqual(preview.default_view_size, 1.0)
+        self.assertTrue(np.allclose(preview._physical_bounds(), (49.5, 50.5, 49.5, 50.5)))
+        preview.zoom_view(2.0)
+        preview.reset_view()
+        self.assertTrue(np.allclose(preview._physical_bounds(), (49.5, 50.5, 49.5, 50.5)))
+
+        panel.scan_area_x.setValue(7.0)
+        panel.scanner_position_x.setValue(10.0)
+        self.assertAlmostEqual(self.window.image_preview.image_parameters.scan_area_x, 1.0)
+        self.assertAlmostEqual(self.window.image_preview.image_parameters.scanner_position_x, 50.0)
+        self.assertIsNot(self.window.image_preview.image_parameters, self.window.overview_map_parameters)
 
     def test_reference_start_requires_connection(self):
         self._draw_reference()
@@ -348,7 +375,7 @@ class ImageChannelTests(unittest.TestCase):
         measurement.wait_for_scan.assert_called_once_with()
         self.assertIs(self.window._image_channels, data)
         self.assertEqual(self.window.image_preview.image.width(), 3)
-        self.assertEqual(self.window.image_preview.parameters.scanner_position_x, 21.3)
+        self.assertEqual(self.window.image_preview.image_parameters.scanner_position_x, 21.3)
         self.assertEqual(self.window.status_field_4.text(), "Overview Map complete")
         self.assertTrue(panel.scan_start_button.isEnabled())
         self.assertTrue(panel.reference_start_button.isEnabled())
@@ -427,8 +454,8 @@ class ImageChannelTests(unittest.TestCase):
         measurement.scan.assert_called_once()
         measurement.wait_for_scan.assert_called_once()
         self.assertIs(self.window._image_channels, data)
-        self.assertEqual(self.window.image_preview.parameters.scanner_position_x, 22.25)
-        self.assertEqual(self.window.image_preview.parameters.scan_area_x, 4.2)
+        self.assertEqual(self.window.image_preview.image_parameters.scanner_position_x, 22.25)
+        self.assertEqual(self.window.image_preview.image_parameters.scan_area_x, 4.2)
         self.assertEqual(self.window.status_field_4.text(), "Reference complete")
         self.assertTrue(panel.reference_start_button.isEnabled())
         self.assertTrue(panel.scan_start_button.isEnabled())
