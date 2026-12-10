@@ -25,6 +25,188 @@ class OverlayToolbarTests(unittest.TestCase):
     def tearDown(self):
         self.window.close()
 
+    def test_cast_points_are_listed_with_rapid_scan_parameters(self):
+        self.window.show()
+        self.app.processEvents()
+        preview = self.window.image_preview
+        panel = self.window.parameter_panel
+        preview.overlays.append({"type": "point", "points": [QPointF(50.5, 49.25)]})
+        preview.overlays.append({"type": "line", "points": [QPointF(49, 49), QPointF(51, 49)], "spacing": 1.0})
+        preview.update()
+        self.app.processEvents()
+        self.app.processEvents()
+        self.assertEqual(panel.rapid_points_list.count(), 4)
+        self.assertIn("50.5000", panel.rapid_point_widget(0).coordinates_text())
+        panel.rapid_averaging.setValue(7)
+        parameters = panel.rapid_point_parameters()
+        self.assertEqual(len(parameters), 4)
+        self.assertEqual((parameters[0].position_x, parameters[0].position_y), (50.5, 49.25))
+        self.assertTrue(all(p.averaging == 7 for p in parameters))
+        preview.clear_overlays()
+        self.app.processEvents()
+        self.app.processEvents()
+        self.assertEqual(panel.rapid_points_list.count(), 0)
+
+    def _cast_point_and_line(self):
+        preview = self.window.image_preview
+        preview.overlays.append({"type": "point", "points": [QPointF(50.5, 49.25)]})
+        preview.overlays.append({"type": "line", "points": [QPointF(49, 49), QPointF(51, 49)], "spacing": 1.0})
+        preview._notify_points()
+        return preview, self.window.parameter_panel
+
+    def _select_rows(self, panel, rows):
+        panel.rapid_points_list.clearSelection()
+        for row in rows:
+            panel.rapid_points_list.item(row).setSelected(True)
+
+    def test_deleting_listed_points_removes_them_from_overlays(self):
+        preview, panel = self._cast_point_and_line()
+        self.assertEqual(panel.rapid_points_list.count(), 4)
+        self.assertFalse(panel.rapid_points_delete_button.isEnabled())
+
+        # The single point overlay disappears entirely.
+        self._select_rows(panel, [0])
+        self.assertTrue(panel.rapid_points_delete_button.isEnabled())
+        self.assertEqual(preview.highlighted_points, [0])
+        panel.rapid_points_delete_button.click()
+        self.assertEqual([o["type"] for o in preview.overlays], ["line"])
+        self.assertEqual(preview.overlay_points(), [(49.0, 49.0), (50.0, 49.0), (51.0, 49.0)])
+        self.assertEqual(panel.rapid_points_list.count(), 3)
+        self.assertEqual(panel.rapid_points_count.text(), "3 points")
+        self.assertEqual(preview.highlighted_points, [])
+        self.assertFalse(panel.rapid_points_delete_button.isEnabled())
+
+        # Grid points are excluded; the list and parameters follow.
+        self._select_rows(panel, [0, 2])
+        panel.rapid_points_delete_button.click()
+        self.assertEqual(preview.overlay_points(), [(50.0, 49.0)])
+        self.assertEqual(
+            [(p.position_x, p.position_y) for p in panel.rapid_point_parameters()],
+            [(50.0, 49.0)],
+        )
+        self.assertEqual(panel.rapid_point_widget(0).index_label.text(), "1")
+        self.assertIn("x = 50.0000", panel.rapid_point_widget(0).coordinates_text())
+
+        # Moving keeps the exclusions, deleting the last point removes the line.
+        preview._move_overlay(preview.overlays[0], QPointF(0.5, 0.0))
+        preview._notify_points()
+        self.assertEqual(preview.overlay_points(), [(50.5, 49.0)])
+        self._select_rows(panel, [0])
+        panel.delete_selected_rapid_points()
+        self.assertEqual(preview.overlays, [])
+        self.assertEqual(panel.rapid_points_list.count(), 0)
+
+    def _rename(self, panel, row, name):
+        editor = panel.rapid_point_widget(row).name_edit
+        editor.clear()
+        QTest.keyClicks(editor, name)
+
+    def test_cast_points_get_incremental_default_names(self):
+        preview, panel = self._cast_point_and_line()
+        self.assertEqual(
+            [r[2] for r in preview.overlay_point_records()], ["P1", "P2", "P3", "P4"]
+        )
+        self.assertEqual(panel.rapid_point_widget(3).name(), "P4")
+        self.assertEqual([p.name for p in panel.rapid_point_parameters()], ["P1", "P2", "P3", "P4"])
+
+        # Deleted numbers are not reused; new points continue the count.
+        preview.delete_points([1])
+        preview.overlays.append({"type": "point", "points": [QPointF(50, 50)]})
+        preview._notify_points()
+        self.assertEqual(
+            [r[2] for r in preview.overlay_point_records()], ["P1", "P3", "P4", "P5"]
+        )
+
+        # A longer line keeps its names (and its deleted point) and only
+        # names the new points.
+        line = preview.overlays[1]
+        line["points"][1] = QPointF(53, 49)
+        preview._notify_points()
+        self.assertEqual(
+            [r[2] for r in preview.overlay_point_records()],
+            ["P1", "P3", "P4", "P6", "P7", "P5"],
+        )
+
+        # No numbers are used while an overlay is being dragged.
+        preview.drag_mode = "line_end"
+        line["points"][1] = QPointF(55, 49)
+        preview._notify_points()
+        self.assertEqual([r[2] for r in preview.overlay_point_records()][-3:], ["", "", "P5"])
+        preview.drag_mode = None
+        preview._notify_points()
+        self.assertEqual(
+            [r[2] for r in preview.overlay_point_records()],
+            ["P1", "P3", "P4", "P6", "P7", "P8", "P9", "P5"],
+        )
+
+        # The count starts over once every point is gone.
+        preview.clear_overlays()
+        preview._notify_points()
+        preview.overlays.append({"type": "point", "points": [QPointF(50, 50)]})
+        preview._notify_points()
+        self.assertEqual([r[2] for r in preview.overlay_point_records()], ["P1"])
+
+    def test_point_names_follow_their_points(self):
+        preview, panel = self._cast_point_and_line()
+        self._rename(panel, 0, "Gold edge")
+        self._rename(panel, 2, "Substrate")
+        self.assertEqual(
+            [r[2] for r in preview.overlay_point_records()],
+            ["Gold edge", "P2", "Substrate", "P4"],
+        )
+        self.assertEqual(
+            [p.name for p in panel.rapid_point_parameters()],
+            ["Gold edge", "P2", "Substrate", "P4"],
+        )
+        # Typing does not rebuild the row, so the editor keeps its cursor.
+        editor = panel.rapid_point_widget(0).name_edit
+        self.assertEqual(editor.cursorPosition(), len("Gold edge"))
+
+        # Moving the line keeps its names; deleting a row shifts the rest up.
+        preview._move_overlay(preview.overlays[1], QPointF(0.0, 0.5))
+        preview._notify_points()
+        self.assertEqual(panel.rapid_point_widget(2).name(), "Substrate")
+        self.assertIn("y = 49.5000", panel.rapid_point_widget(2).coordinates_text())
+        panel.rapid_point_widget(1).delete_button.click()
+        self.assertEqual(panel.rapid_points_list.count(), 3)
+        self.assertEqual(panel.rapid_point_widget(1).name(), "Substrate")
+        self.assertEqual(panel.rapid_point_widget(1).index_label.text(), "2")
+
+        # A cleared name stays empty instead of getting a default again.
+        self._rename(panel, 0, "")
+        panel.rapid_point_widget(0).name_edit.textEdited.emit("")
+        preview._notify_points()
+        self.assertEqual(preview.overlay_point_records()[0][2], "")
+        self.assertEqual(panel.rapid_point_widget(0).name(), "")
+
+    def test_delete_key_removes_selected_points(self):
+        preview, panel = self._cast_point_and_line()
+        panel.tabs.setCurrentIndex(1)  # Rapid Scan
+        self.window.activateWindow()
+        self.app.processEvents()
+        self._select_rows(panel, [1, 2])
+        panel.rapid_points_list.setFocus()
+        QTest.keyClick(panel.rapid_points_list, Qt.Key_Delete)
+        self.assertEqual(preview.overlay_points(), [(50.5, 49.25), (51.0, 49.0)])
+        self._select_rows(panel, [0])
+        QTest.keyClick(panel.rapid_points_list, Qt.Key_Backspace)
+        self.assertEqual(preview.overlay_points(), [(51.0, 49.0)])
+
+    def test_reshaping_grid_restores_deleted_points(self):
+        preview = self.window.image_preview
+        preview.overlays.append({
+            "type": "rectangle",
+            "points": [QPointF(49, 49), QPointF(50, 50)],
+            "spacing_x": 1.0,
+            "spacing_y": 1.0,
+        })
+        preview._notify_points()
+        preview.delete_points([0, 3])
+        self.assertEqual(len(preview.overlay_points()), 2)
+        preview._paint_overlay_grid(preview.overlays[0])
+        self.assertNotIn("excluded", preview.overlays[0])
+        self.assertGreater(len(preview.overlay_points()), 4)
+
     def test_parameter_and_image_panels_are_adjacent(self):
         left_panel = self.window.findChild(QScrollArea).parentWidget()
         image_panel = self.window.image_preview.parentWidget()
@@ -33,36 +215,53 @@ class OverlayToolbarTests(unittest.TestCase):
                 self.window.theme_action.trigger()
             self.app.processEvents()
             with self.subTest(theme=theme):
-                self.assertEqual(image_panel.x(), left_panel.geometry().right() + 1)
+                self.assertEqual(
+                    image_panel.mapTo(self.window, QPoint(0, 0)).x(),
+                    left_panel.geometry().right() + 1 + 8,
+                )
 
     def test_toolbar_position_and_editing_follow_active_tab(self):
         tabs = self.window.parameter_panel.tabs
         toolbar = self.window.overlay_toolbar
         self.assertTrue(toolbar.isVisible())
-        self.assertFalse(toolbar.isEnabled())
+        self.assertFalse(self.window.overlay_menu_button.isEnabled())
         self.assertFalse(self.window.image_preview.overlay_editing_enabled)
         preview_panel = self.window.image_preview.parentWidget()
-        self.assertGreater(toolbar.x(), preview_panel.geometry().right())
+        self.assertGreater(
+            toolbar.mapTo(self.window, QPoint(0, 0)).x(),
+            preview_panel.mapTo(self.window, QPoint(preview_panel.width(), 0)).x() - 1,
+        )
+        spectrum_toolbar = self.window.spectrum_toolbar
+        self.assertEqual(
+            spectrum_toolbar.mapTo(self.window, QPoint(0, 0)).x(),
+            toolbar.mapTo(self.window, QPoint(0, 0)).x(),
+        )
+        self.assertGreater(
+            spectrum_toolbar.mapTo(self.window, QPoint(0, 0)).y(),
+            toolbar.mapTo(self.window, QPoint(0, 0)).y(),
+        )
+        self.window._show_overlay_popup()
+        self.app.processEvents()
         buttons = list(self.window.overlay_tool_buttons.values())
         self.assertTrue(all(button.x() == buttons[0].x() for button in buttons))
         self.assertTrue(all(a.y() < b.y() for a, b in zip(buttons, buttons[1:])))
 
         tabs.setCurrentIndex(2)
         self.assertTrue(toolbar.isVisible())
-        self.assertFalse(toolbar.isEnabled())
+        self.assertFalse(self.window.overlay_menu_button.isEnabled())
         self.assertFalse(self.window.image_preview.overlay_editing_enabled)
 
         tabs.setCurrentIndex(1)
         self.app.processEvents()
         self.assertTrue(toolbar.isVisible())
-        self.assertTrue(toolbar.isEnabled())
+        self.assertTrue(self.window.overlay_menu_button.isEnabled())
         self.assertTrue(self.window.image_preview.overlay_editing_enabled)
 
         self.window.overlay_tool_buttons["line"].click()
         self.assertEqual(self.window.image_preview.active_tool, "line")
         tabs.setCurrentIndex(0)
         self.assertTrue(toolbar.isVisible())
-        self.assertFalse(toolbar.isEnabled())
+        self.assertFalse(self.window.overlay_menu_button.isEnabled())
         self.assertFalse(self.window.image_preview.overlay_editing_enabled)
         tabs.setCurrentIndex(1)
         self.assertFalse(self.window.overlay_tool_buttons["point"].isChecked())
@@ -87,7 +286,7 @@ class OverlayToolbarTests(unittest.TestCase):
         self.assertTrue(reference.isChecked())
         self.assertEqual(self.window.image_preview.active_tool, "scan_region")
         self.assertTrue(self.window.image_preview.overlay_editing_enabled)
-        self.assertFalse(self.window.overlay_toolbar.isEnabled())
+        self.assertFalse(self.window.overlay_menu_button.isEnabled())
         self.assertFalse(self.window.overlay_tool_buttons["point"].isChecked())
         panel.tabs.setCurrentIndex(1)
         self.assertFalse(reference.isChecked())
@@ -169,8 +368,6 @@ class OverlayToolbarTests(unittest.TestCase):
         self.assertEqual(panel.current_parameters(), original)
         self.assertIs(panel.reference_area_parameters, reference)
         assert_reference_matches(selected)
-        self.assertFalse(panel.drift_reference_position_lock.isChecked())
-        self.assertFalse(panel.drift_reference_scan_area_lock.isChecked())
         self.assertTrue(panel.drift_reference_area.isEnabled())
         self.assertFalse(panel.drift_reference_area.isChecked())
         self.assertFalse(preview.overlay_editing_enabled)
@@ -287,9 +484,8 @@ class OverlayToolbarTests(unittest.TestCase):
             control.setValue(value)
             assert_bounds()
         self.assertEqual(events, [])
-        panel.drift_reference_scan_area_lock.click()
         panel.drift_reference_scan_area_x.setValue(2.2)
-        self.assertEqual(panel.reference_area_parameters.scan_area_y, 2.2)
+        self.assertEqual(panel.reference_area_parameters.scan_area_x, 2.2)
         assert_bounds()
 
         panel.tabs.setCurrentIndex(1)
@@ -307,14 +503,11 @@ class OverlayToolbarTests(unittest.TestCase):
         ).toPoint()
         QTest.mouseClick(preview, Qt.LeftButton, pos=center)
         panel.drift_reference_mirror_position.setValue(345)
-        if not panel.drift_reference_scan_area_lock.isChecked():
-            panel.drift_reference_scan_area_lock.click()
         preview.delete_selected_overlay()
         self.assertIsNone(preview.reference_overlay)
         self.assertIsNone(panel.reference_area_parameters)
         self.assertIsNone(self.window.reference_area_parameters)
         self.assertFalse(panel.drift_reference_position_x.isEnabled())
-        self.assertFalse(panel.drift_reference_scan_area_lock.isChecked())
         self.assertEqual(panel.drift_reference_position_x.text(), "Not set")
         self.assertEqual(panel.drift_reference_mirror_position.value(), 345)
         with patch("step_scan_app.QMessageBox.warning") as warning, \

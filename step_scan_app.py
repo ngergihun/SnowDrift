@@ -14,10 +14,13 @@ from pathlib import Path
 from dataclasses import dataclass, replace
 
 import numpy as np
-from PySide6.QtCore import QLocale, QObject, QPointF, QThread, QRectF, Qt, Signal, Slot
-from PySide6.QtGui import QAction, QColor, QIcon, QImage, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtCore import QLocale, QObject, QPoint, QPointF, QThread, QRectF, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import (
+    QAction, QBrush, QColor, QIcon, QImage, QKeySequence, QShortcut, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRegion,
+)
 from PySide6.QtWidgets import (
     QApplication,
+    QAbstractItemView,
     QAbstractSpinBox,
     QButtonGroup,
     QCheckBox,
@@ -29,6 +32,8 @@ from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QGroupBox,
+    QListWidget,
+    QListWidgetItem,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -37,6 +42,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSplitter,
     QSpinBox,
     QStatusBar,
     QStyle,
@@ -50,6 +56,11 @@ from scan_control import CustomWhiteLightScan, neaSNOM
 from step_scan_style import STYLE_ACCENTS, THEMES, material_style
 
 try:
+    import pyqtgraph as pg
+except ImportError:
+    pg = None
+
+try:
     from pySNOM.images import BackgroundPolyFit, LineLevel
 except ImportError:
     BackgroundPolyFit = None
@@ -61,7 +72,7 @@ FINGERPRINT = "af3b0d0f-cdbb-4555-9bdb-6fe200b64b51"
 PATH_TO_DLL = ""
 CONTACT_TA_PERCENTAGE = 0.8
 INPUT_WIDTH = 92
-PAIR_INPUT_WIDTH = 80
+PAIR_INPUT_WIDTH = 84
 LEFT_PANEL_WIDTH = 520
 MIN_OVERLAY_SPACING_UM = 0.005
 DEFAULT_OVERLAY_POINT_COUNT = 4
@@ -266,10 +277,25 @@ class BasicScanParameters:
     pixel_area_y: int = 67
     integration_time: float = 9.8
     rotation: float = 0.0
+    name: str = ""
 
 @dataclass
 class WhiteLightScanParameters(BasicScanParameters):
     mirror_position: float = 800.0
+
+@dataclass
+class RapidScanPointParameters:
+    """Rapid (nano-FTIR) scan settings for one point of the image overlays."""
+    position_x: float
+    position_y: float
+    interferometer_center: float
+    interferometer_distance: float
+    spectral_resolution: float
+    pixels_spectral_bandwidth: int
+    averaging: int
+    integration_time: float
+    name: str = ""
+
 
 @dataclass
 class StepScanParameters(WhiteLightScanParameters):
@@ -287,6 +313,18 @@ MIN_VIEW_SIZE_UM = 0.05
 MAX_VIEW_SIZE_UM = 100.0
 
 
+if pg is not None:
+
+    class RoundedPlotWidget(pg.PlotWidget):
+        RADIUS = 10
+
+        def resizeEvent(self, event):
+            super().resizeEvent(event)
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(self.rect()), self.RADIUS, self.RADIUS)
+            self.setMask(QRegion(path.toFillPolygon().toPolygon()))
+
+
 class ImagePreview(QWidget):
     """Image panel with physical axes and editable measurement overlays."""
 
@@ -294,6 +332,8 @@ class ImagePreview(QWidget):
     scan_region_selected = Signal(object)
     reference_area_deleted = Signal()
     overlay_drawn = Signal()
+    points_changed = Signal(object)
+    color_range_changed = Signal(float, float)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -302,6 +342,12 @@ class ImagePreview(QWidget):
         self.image_parameters = None
         self.image = None
         self.image_channel = ""
+        self.image_range = None
+        self.image_data = None
+        self.data_range = None
+        self.colormap_name = "gray"
+        self.manual_range = None
+        self._lut = None
         self.theme_background = QColor("#1e1e1e")
         self.theme_text = QColor("#cccccc")
         self.axis_color = QColor("#a6a6a6")
@@ -313,6 +359,10 @@ class ImagePreview(QWidget):
         self.overlay_editing_enabled = False
         self.reference_editing_enabled = False
         self.overlays = []
+        self._reported_points = []
+        self.highlighted_points = []
+        self._next_point_number = 1
+        self._defer_default_names = False
         self.reference_overlay = None
         self.selected_overlay = None
         self.drag_mode = None
@@ -325,7 +375,7 @@ class ImagePreview(QWidget):
         self.view_size = self.default_view_size
         self.pan_last = None
         self.setMouseTracking(True)
-        self.setMinimumSize(520, 420)
+        self.setMinimumSize(200, 100)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
     def set_theme_colors(self, colors):
@@ -363,39 +413,54 @@ class ImagePreview(QWidget):
         self.update()
 
     def set_image_data(self, data, channel):
-        self.image = self._array_to_image(data)
-        self.image_channel = channel
-        self.update()
-
-    def _array_to_image(self, data):
-        import numpy as np
-
-        array = np.asarray(data)
-        array = np.squeeze(array)
+        array = np.squeeze(np.asarray(data, dtype=float))
         if array.ndim != 2:
             raise ValueError(f"Expected 2D image data, got shape {array.shape}.")
-
-        finite = np.isfinite(array)
-        if not finite.any():
+        finite = array[np.isfinite(array)]
+        if finite.size == 0:
             raise ValueError("Image data contains no finite values.")
+        self.image_data = array
+        self.image_channel = channel
+        self.data_range = (float(finite.min()), float(finite.max()))
+        self._rebuild_image()
 
-        low = float(np.nanmin(array[finite]))
-        high = float(np.nanmax(array[finite]))
-        if high <= low:
-            scaled = np.zeros(array.shape, dtype=np.uint8)
+    def set_colormap(self, name):
+        from cmap import Colormap
+
+        samples = np.asarray(Colormap(name)(np.linspace(0.0, 1.0, 256)), dtype=float)
+        self._lut = (samples[:, :3] * 255).astype(np.uint8)
+        self.colormap_name = name
+        self._rebuild_image()
+
+    def set_color_range(self, low, high):
+        """Set a manual color scale; None restores the automatic data range."""
+        if low is None or high is None:
+            self.manual_range = None
+        elif high > low:
+            self.manual_range = (float(low), float(high))
         else:
-            scaled = np.clip((array - low) * 255.0 / (high - low), 0, 255).astype(
-                np.uint8
-            )
+            return
+        self._rebuild_image()
 
-        height, width = scaled.shape
-        return QImage(
-            scaled.tobytes(),
-            width,
-            height,
-            width,
-            QImage.Format_Grayscale8,
-        ).copy()
+    def _rebuild_image(self):
+        if self._lut is None:
+            self.set_colormap(self.colormap_name)
+            return
+        if self.image_data is None:
+            self.update()
+            return
+        low, high = self.manual_range or self.data_range
+        self.image_range = (low, high)
+        if high <= low:
+            index = np.zeros(self.image_data.shape, dtype=np.intp)
+        else:
+            scaled = (np.nan_to_num(self.image_data, nan=low) - low) / (high - low)
+            index = np.clip(scaled * 255.0, 0, 255).astype(np.intp)
+        rgb = np.ascontiguousarray(self._lut[index])
+        height, width, _ = rgb.shape
+        self.image = QImage(rgb.data, width, height, width * 3, QImage.Format_RGB888).copy()
+        self.color_range_changed.emit(low, high)
+        self.update()
 
     def set_active_tool(self, tool):
         self.active_tool = tool
@@ -418,9 +483,9 @@ class ImagePreview(QWidget):
             self.update()
 
     def _canvas_rect(self):
-        available = QRectF(72, 24, self.width() - 100, self.height() - 78)
+        available = QRectF(72, 24, self.width() - 158, self.height() - 78)
         side = max(min(available.width(), available.height()), 1.0)
-        left = available.left() + (available.width() - side) / 2.0
+        left = available.right() - side
         top = available.top() + (available.height() - side) / 2.0
         return QRectF(left, top, side, side)
 
@@ -650,6 +715,139 @@ class ImagePreview(QWidget):
         opposite = corners[(corner_index + 2) % 4]
         overlay["points"] = [opposite, phys_point]
 
+    def _active_points(self, overlay):
+        """Generated points of an overlay, minus the ones deleted from the point list."""
+        excluded = overlay.get("excluded")
+        points = self._generated_points(overlay)
+        if not excluded:
+            return points
+        return [point for index, point in enumerate(points) if index not in excluded]
+
+    @staticmethod
+    def _reset_excluded_points(overlay):
+        # Exclusions are indices into the generated grid; they lose their
+        # meaning once the grid is resized or re-spaced. Names are kept by
+        # index (see _assign_default_names), so a grown grid keeps its names.
+        overlay.pop("excluded", None)
+
+    def _assign_default_names(self):
+        """Give every unnamed point the next default name: P1, P2, ...
+
+        The counter only grows, so a name is never reused while points exist;
+        it starts again from P1 once no points are left. Naming waits while an
+        overlay is being dragged or re-spaced, so intermediate grids do not use
+        up numbers.
+        """
+        if self.drag_mode is not None or self._defer_default_names:
+            return
+        has_points = False
+        for overlay in self.overlays:
+            count = len(self._generated_points(overlay))
+            names = overlay.get("names")
+            if names:
+                for index in [index for index in names if index >= count]:
+                    del names[index]
+            excluded = overlay.get("excluded", ())
+            for index in range(count):
+                if index in excluded:
+                    continue
+                has_points = True
+                if names is None or index not in names:
+                    names = overlay.setdefault("names", {})
+                    names[index] = f"P{self._next_point_number}"
+                    self._next_point_number += 1
+        if not has_points:
+            self._next_point_number = 1
+
+    def _point_sources(self):
+        """(overlay, generated index) for every listed point, in list order."""
+        sources = []
+        for overlay in self.overlays:
+            excluded = overlay.get("excluded", ())
+            for index in range(len(self._generated_points(overlay))):
+                if index not in excluded:
+                    sources.append((overlay, index))
+        return sources
+
+    def overlay_points(self):
+        points = []
+        for overlay in self.overlays:
+            points.extend((point.x(), point.y()) for point in self._active_points(overlay))
+        return points
+
+    def overlay_point_records(self):
+        """(x, y, name) for every listed point, in the order of overlay_points()."""
+        records = []
+        for overlay in self.overlays:
+            excluded = overlay.get("excluded", ())
+            names = overlay.get("names", {})
+            for index, point in enumerate(self._generated_points(overlay)):
+                if index not in excluded:
+                    records.append((point.x(), point.y(), names.get(index, "")))
+        return records
+
+    def set_point_name(self, flat_index, name):
+        """Name a point by its position in overlay_points()."""
+        sources = self._point_sources()
+        if not 0 <= flat_index < len(sources):
+            return
+        overlay, point_index = sources[flat_index]
+        # An empty name is kept as such, so a cleared name is not replaced by
+        # a default one.
+        overlay.setdefault("names", {})[point_index] = name
+        self._notify_points()
+
+    def delete_points(self, indices):
+        """Remove points by their position in overlay_points().
+
+        A single-point overlay is removed outright; a point generated by a line,
+        rectangle or ellipse is excluded from that overlay's grid, and the
+        overlay is removed once none of its points remain.
+        """
+        sources = self._point_sources()
+        removed_overlays = []
+        for flat_index in sorted(set(indices)):
+            if not 0 <= flat_index < len(sources):
+                continue
+            overlay, point_index = sources[flat_index]
+            if overlay["type"] == "point":
+                removed_overlays.append(overlay)
+                continue
+            excluded = overlay.setdefault("excluded", set())
+            excluded.add(point_index)
+            if len(excluded) >= len(self._generated_points(overlay)):
+                removed_overlays.append(overlay)
+        if removed_overlays:
+            selected = (
+                self.overlays[self.selected_overlay]
+                if self.selected_overlay is not None and 0 <= self.selected_overlay < len(self.overlays)
+                else None
+            )
+            self.overlays = [
+                overlay for overlay in self.overlays
+                if not any(overlay is removed for removed in removed_overlays)
+            ]
+            self.selected_overlay = next(
+                (index for index, overlay in enumerate(self.overlays) if overlay is selected),
+                None,
+            )
+            self.drag_mode = None
+        self.highlighted_points = []
+        self.update()
+        self._notify_points()
+
+    def set_highlighted_points(self, indices):
+        """Mark points (positions in overlay_points()) chosen in the point list."""
+        self.highlighted_points = sorted(set(indices))
+        self.update()
+
+    def _notify_points(self):
+        self._assign_default_names()
+        records = self.overlay_point_records()
+        if records != self._reported_points:
+            self._reported_points = records
+            self.points_changed.emit(records)
+
     def delete_selected_overlay(self):
         if self.selected_overlay is None:
             return
@@ -721,6 +919,7 @@ class ImagePreview(QWidget):
         else:
             overlay["spacing_x"] = PAINT_GRID_SPACING_UM
             overlay["spacing_y"] = PAINT_GRID_SPACING_UM
+        self._reset_excluded_points(overlay)
         self.update()
 
     def _selected_delete_rect(self):
@@ -771,17 +970,23 @@ class ImagePreview(QWidget):
             "spacing": overlay.get("spacing"),
             "spacing_x": overlay.get("spacing_x"),
             "spacing_y": overlay.get("spacing_y"),
+            "excluded": overlay.get("excluded"),
+            "names": overlay.get("names"),
         }
 
         def um_to_nm(value):
             return max(value, MIN_OVERLAY_SPACING_UM) * 1000.0
 
         def apply_spacing():
+            spacing_keys = ("spacing",) if overlay["type"] == "line" else ("spacing_x", "spacing_y")
+            before = [overlay.get(key) for key in spacing_keys]
             if overlay["type"] == "line":
                 overlay["spacing"] = max(dx_input.value() / 1000.0, MIN_OVERLAY_SPACING_UM)
             else:
                 overlay["spacing_x"] = max(dx_input.value() / 1000.0, MIN_OVERLAY_SPACING_UM)
                 overlay["spacing_y"] = max(dy_input.value() / 1000.0, MIN_OVERLAY_SPACING_UM)
+            if [overlay.get(key) for key in spacing_keys] != before:
+                self._reset_excluded_points(overlay)
             self.update()
 
         dx_input = QDoubleSpinBox(dialog)
@@ -818,7 +1023,11 @@ class ImagePreview(QWidget):
         layout.addRow(buttons)
 
         dialog.move(global_position.toPoint())
-        result = dialog.exec()
+        self._defer_default_names = True
+        try:
+            result = dialog.exec()
+        finally:
+            self._defer_default_names = False
         if result != QDialog.Accepted:
             for key, value in original_spacing.items():
                 if value is None:
@@ -862,9 +1071,19 @@ class ImagePreview(QWidget):
     def _draw_overlay_points(self, painter, overlay):
         painter.setPen(QPen(QColor("#f97316"), 1))
         painter.setBrush(QColor("#f97316"))
-        for point in self._generated_points(overlay):
+        for point in self._active_points(overlay):
             screen = self._phys_to_screen(point)
             painter.drawEllipse(screen, 3.3, 3.3)
+
+    def _draw_highlighted_points(self, painter):
+        if not self.highlighted_points:
+            return
+        points = self.overlay_points()
+        painter.setPen(QPen(QColor("#facc15"), 2))
+        painter.setBrush(Qt.NoBrush)
+        for index in self.highlighted_points:
+            if 0 <= index < len(points):
+                painter.drawEllipse(self._phys_to_screen(QPointF(*points[index])), 8, 8)
 
     def _draw_handles(self, painter, overlay):
         handle_points = []
@@ -982,6 +1201,7 @@ class ImagePreview(QWidget):
             self._draw_overlay(painter, overlay, index == self.selected_overlay)
         if self.drawing_overlay is not None:
             self._draw_overlay(painter, self.drawing_overlay, True)
+        self._draw_highlighted_points(painter)
         painter.restore()
         if self.selected_overlay is not None:
             self._draw_delete_x(painter)
@@ -993,6 +1213,41 @@ class ImagePreview(QWidget):
             self.image_channel or "Image preview",
         )
         self._draw_axes(painter, canvas)
+        self._draw_colorbar(painter, canvas)
+        QTimer.singleShot(0, self._notify_points)
+
+    def _draw_colorbar(self, painter, canvas):
+        if self.image is None or self.image_range is None:
+            return
+        low, high = self.image_range
+        bar = QRectF(canvas.right() + 10, canvas.top(), 14, canvas.height())
+        gradient = QLinearGradient(bar.topLeft(), bar.bottomLeft())
+        if self._lut is not None:
+            for position in np.linspace(0.0, 1.0, 17):
+                r, g, b = self._lut[int(round((1.0 - position) * 255))]
+                gradient.setColorAt(float(position), QColor(int(r), int(g), int(b)))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(gradient))
+        painter.drawRect(bar)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(self.axis_line_color, 1))
+        painter.drawRect(bar)
+        painter.setPen(self.axis_color)
+        metrics = painter.fontMetrics()
+        peak = max(abs(low), abs(high))
+        exponent = math.floor(math.log10(peak)) if peak > 0 else 0
+        if -3 <= exponent <= 3:
+            exponent = 0
+        scale = 10.0 ** exponent
+        if exponent:
+            painter.drawText(QPointF(bar.left(), bar.top() - 6), f"\u00d710^{exponent}")
+        for fraction in (0.0, 0.25, 0.5, 0.75, 1.0):
+            y = bar.bottom() - fraction * bar.height()
+            painter.drawLine(QPointF(bar.right(), y), QPointF(bar.right() + 4, y))
+            text = f"{(low + fraction * (high - low)) / scale:.3g}"
+            painter.drawText(
+                QPointF(bar.right() + 7, y + metrics.ascent() / 2.0 - 1), text
+            )
 
     def mouseMoveEvent(self, event):
         canvas = self._canvas_rect()
@@ -1031,9 +1286,12 @@ class ImagePreview(QWidget):
                 overlay["points"][0] = current
             elif self.drag_mode == "line_start":
                 overlay["points"] = [QPointF(self.drag_original[1]), current]
+                self._reset_excluded_points(overlay)
             elif self.drag_mode == "line_end":
                 overlay["points"] = [QPointF(self.drag_original[0]), current]
+                self._reset_excluded_points(overlay)
             elif self.drag_mode.startswith("corner_"):
+                self._reset_excluded_points(overlay)
                 original_overlay = {"points": self.drag_original}
                 corners = self._rect_corners(original_overlay)
                 corner_index = int(self.drag_mode.split("_")[1])
@@ -1209,6 +1467,127 @@ def read_simulated_overview(path, settings):
     return data, parameters
 
 
+def style_combo_popup(combo, colors, highlight):
+    """Theme the dropdown list of a combo box, which Qt draws in a separate window."""
+    combo.view().setStyleSheet(
+        f"QListView {{ background-color: {colors['input']}; color: {colors['input_text']};"
+        f" border: 1px solid {colors['input_border']}; outline: 0; }}"
+        f"QListView::item:hover {{ background-color: {colors['button_hover']}; }}"
+        f"QListView::item:selected {{ background-color: {highlight};"
+        f" color: {colors['button_text']}; }}"
+    )
+    combo.view().window().setStyleSheet(f"background-color: {colors['input']}; border: none;")
+    metrics = combo.fontMetrics()
+    widest = max((metrics.horizontalAdvance(combo.itemText(i)) for i in range(combo.count())), default=0)
+    combo.view().setMinimumWidth(widest + 40)
+
+
+class FloatingPanel(QFrame):
+    """Rounded popup that opens beside a sidebar button."""
+
+    def __init__(self, owner, name):
+        super().__init__(owner, Qt.Popup | Qt.FramelessWindowHint)
+        self.setLocale(QLocale.c())
+        self.setObjectName(name)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._background = "#252526"
+        self._border = "#3c3c3c"
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor(self._border), 1))
+        painter.setBrush(QColor(self._background))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 10, 10)
+
+    def apply_theme(self, colors):
+        self._background = colors["card"]
+        self._border = colors["card_border"]
+        self.update()
+        name = self.objectName()
+        self.setStyleSheet(
+            f"#{name} {{ background: transparent; border: none; }}"
+            f"#{name} QLabel {{ color: {colors['text']}; background: transparent; }}"
+        )
+
+    def show_beside(self, button):
+        self.adjustSize()
+        origin = button.mapToGlobal(QPoint(0, 0))
+        screen = button.screen().availableGeometry()
+        x = max(origin.x() - self.width() - 10, screen.left())
+        y = origin.y() + button.height() - self.height()
+        y = min(max(y, screen.top() + 4), screen.bottom() - self.height() - 4)
+        self.move(x, y)
+        self.show()
+
+
+class ColormapPopup(FloatingPanel):
+    """Small floating panel to choose the colormap and the color scale limits."""
+
+    colormap_changed = Signal(str)
+    range_changed = Signal(object, object)
+
+    def __init__(self, owner):
+        super().__init__(owner, "colormapPopup")
+        from cmap import Catalog
+
+        names = sorted(
+            Catalog().unique_keys(prefer_short_names=True, normalized_names=False),
+            key=str.lower,
+        )
+        layout = QFormLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setVerticalSpacing(6)
+        self.colormap_box = QComboBox()
+        self.colormap_box.addItems(names)
+        self.colormap_box.setCurrentText("gray")
+        self.colormap_box.setMaxVisibleItems(15)
+        self.min_spin = self._spin()
+        self.max_spin = self._spin()
+        self.auto_button = QPushButton("Auto")
+        layout.addRow("Colormap", self.colormap_box)
+        layout.addRow("Min", self.min_spin)
+        layout.addRow("Max", self.max_spin)
+        layout.addRow(self.auto_button)
+        self.colormap_box.currentTextChanged.connect(self.colormap_changed)
+        self._editing = False
+        self.min_spin.valueChanged.connect(self._emit_range)
+        self.max_spin.valueChanged.connect(self._emit_range)
+        self.auto_button.clicked.connect(lambda: self.range_changed.emit(None, None))
+
+    def apply_theme(self, colors):
+        super().apply_theme(colors)
+        style_combo_popup(self.colormap_box, colors, self.palette().highlight().color().name())
+
+    @staticmethod
+    def _spin():
+        spin = QDoubleSpinBox()
+        spin.setLocale(QLocale.c())
+        spin.setDecimals(6)
+        spin.setRange(-1e30, 1e30)
+        spin.setMinimumWidth(130)
+        return spin
+
+    def _emit_range(self):
+        self._editing = True
+        try:
+            self.range_changed.emit(self.min_spin.value(), self.max_spin.value())
+        finally:
+            self._editing = False
+
+    def show_range(self, low, high):
+        if self._editing:
+            return
+        for spin, value in ((self.min_spin, low), (self.max_spin, high)):
+            spin.blockSignals(True)
+            spin.setDecimals(max(2, min(12, 3 - math.floor(math.log10(abs(high - low))) if high != low else 6)))
+            if high > low:
+                spin.setSingleStep((high - low) / 50.0)
+            spin.setValue(value)
+            spin.blockSignals(False)
+
+
 class OverlayToolButton(QToolButton):
     double_clicked = Signal()
 
@@ -1263,9 +1642,71 @@ class NoPopUpQComboBox(QComboBox):
             self.setCurrentIndex(new_index)
 
 
+class RapidPointItem(QWidget):
+    """One row of the measurement point list: index, editable name, coordinates."""
+
+    name_edited = Signal(str)
+    delete_clicked = Signal()
+
+    def __init__(self, number, x, y, name="", parent=None):
+        super().__init__(parent)
+        self.setLocale(QLocale.c())
+        layout = QGridLayout(self)
+        layout.setContentsMargins(6, 4, 4, 4)
+        layout.setHorizontalSpacing(8)
+        layout.setVerticalSpacing(2)
+
+        self.index_label = QLabel()
+        self.index_label.setObjectName("pointIndex")
+        self.index_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.index_label.setMinimumWidth(24)
+
+        self.name_edit = QLineEdit()
+        self.name_edit.setObjectName("pointName")
+        self.name_edit.setPlaceholderText("Point name")
+        self.name_edit.setToolTip("Name / title of this measurement point")
+        self.name_edit.setClearButtonEnabled(True)
+        self.name_edit.textEdited.connect(self.name_edited)
+
+        self.coordinates_label = QLabel()
+        self.coordinates_label.setObjectName("pointCoordinates")
+
+        self.delete_button = QToolButton()
+        self.delete_button.setObjectName("pointDeleteButton")
+        self.delete_button.setText("\u2715")
+        self.delete_button.setToolTip("Delete this point")
+        self.delete_button.setAccessibleName("Delete point")
+        self.delete_button.setFixedSize(24, 24)
+        self.delete_button.clicked.connect(self.delete_clicked)
+
+        layout.addWidget(self.index_label, 0, 0)
+        layout.addWidget(self.name_edit, 0, 1)
+        layout.addWidget(self.delete_button, 0, 2)
+        layout.addWidget(self.coordinates_label, 1, 1, 1, 2)
+        layout.setColumnStretch(1, 1)
+        self.set_point(number, x, y, name)
+
+    def set_point(self, number, x, y, name):
+        self.index_label.setText(f"{number}")
+        self.coordinates_label.setText(f"x = {x:.4f} um    y = {y:.4f} um")
+        # Only touch the editor when the text really differs, so updates that
+        # echo the user's own typing never move the cursor.
+        if self.name_edit.text() != name:
+            self.name_edit.setText(name)
+
+    def name(self):
+        return self.name_edit.text()
+
+    def coordinates_text(self):
+        return self.coordinates_label.text()
+
+
 class ParameterPanel(QWidget):
     parameters_changed = Signal(object)
     active_tab_changed = Signal(str)
+    rapid_points_delete_requested = Signal(list)
+    rapid_points_selection_changed = Signal(list)
+    rapid_point_renamed = Signal(int, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1326,6 +1767,7 @@ class ParameterPanel(QWidget):
         layout.setSpacing(10)
         layout.addWidget(self._build_rapid_scan_group())
         layout.addWidget(self._build_rapid_drift_group())
+        layout.addWidget(self._build_rapid_points_group())
         layout.addStretch(1)
         return tab
 
@@ -1345,6 +1787,7 @@ class ParameterPanel(QWidget):
     def _build_scan_group(self):
         group = QGroupBox("Scan parameters")
         form = QFormLayout(group)
+        form.setVerticalSpacing(4)
 
         self.purge_delay = self._int_spin(0, 30)
         form.addRow("Purge delay", self._unit_widget(self.purge_delay, "min"))
@@ -1391,6 +1834,7 @@ class ParameterPanel(QWidget):
     def _build_sequence_group(self):
         group = QGroupBox("Step-scan sequence")
         form = QFormLayout(group)
+        form.setVerticalSpacing(4)
 
         self.ifg_start_pos = self._float_spin(-100000.0, 100000.0)
         self.ifg_end_pos = self._float_spin(-100000.0, 100000.0)
@@ -1409,6 +1853,7 @@ class ParameterPanel(QWidget):
     def _build_rapid_scan_group(self):
         group = QGroupBox("Rapid scan parameters")
         form = QFormLayout(group)
+        form.setVerticalSpacing(4)
 
         self.rapid_interferometer_center = self._float_spin(0.0, 800.0, decimals=2)
         self.rapid_interferometer_center.setFixedWidth(int(INPUT_WIDTH * 0.8))
@@ -1467,6 +1912,7 @@ class ParameterPanel(QWidget):
     def _build_rapid_drift_group(self):
         group = QGroupBox("Drift correction parameters")
         form = QFormLayout(group)
+        form.setVerticalSpacing(4)
 
         self.number_of_repeats = self._int_spin(1, 1000000)
         self.number_of_repeats.setFixedWidth(int(INPUT_WIDTH * 0.8))
@@ -1478,9 +1924,116 @@ class ParameterPanel(QWidget):
         )
         return group
 
+    def _build_rapid_points_group(self):
+        group = QGroupBox("Measurement points")
+        layout = QVBoxLayout(group)
+        self._rapid_points = []
+        self.rapid_points_list = QListWidget()
+        self.rapid_points_list.setObjectName("rapidPointsList")
+        self.rapid_points_list.setFixedHeight(230)
+        self.rapid_points_list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.rapid_points_list.setToolTip(
+            "Points cast by the image overlays.\n"
+            "Select points (Shift/Ctrl/Cmd-click for several) and press Delete to remove them."
+        )
+        self.rapid_points_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.rapid_points_list.itemSelectionChanged.connect(self._rapid_points_selection_changed)
+        for key in (QKeySequence.Delete, QKeySequence(Qt.Key_Backspace)):
+            shortcut = QShortcut(key, self.rapid_points_list)
+            shortcut.setContext(Qt.WidgetShortcut)
+            shortcut.activated.connect(self.delete_selected_rapid_points)
+        layout.addWidget(self.rapid_points_list)
+
+        controls = QHBoxLayout()
+        self.rapid_points_count = QLabel("0 points")
+        self.rapid_points_delete_button = QPushButton("Delete selected")
+        self.rapid_points_delete_button.setToolTip("Remove the selected points from the measurement")
+        self.rapid_points_delete_button.setEnabled(False)
+        self.rapid_points_delete_button.clicked.connect(self.delete_selected_rapid_points)
+        controls.addWidget(self.rapid_points_count)
+        controls.addStretch(1)
+        controls.addWidget(self.rapid_points_delete_button)
+        layout.addLayout(controls)
+        return group
+
+    def set_rapid_points(self, points):
+        """Show the cast points; each entry is (x, y) or (x, y, name)."""
+        records = [
+            (float(point[0]), float(point[1]), point[2] if len(point) > 2 else "")
+            for point in points
+        ]
+        previous_count = len(self._rapid_points)
+        self._rapid_points = records
+        if len(records) == previous_count:
+            # Same rows (moved overlay, renamed point): update in place so the
+            # selection and a name being typed are kept.
+            for row, (x, y, name) in enumerate(records):
+                self.rapid_point_widget(row).set_point(row + 1, x, y, name)
+        else:
+            self.rapid_points_list.clear()
+            for row, (x, y, name) in enumerate(records):
+                self._add_rapid_point_row(row, x, y, name)
+        count = len(records)
+        self.rapid_points_count.setText(f"{count} point{'' if count == 1 else 's'}")
+
+    def _add_rapid_point_row(self, row, x, y, name):
+        item = QListWidgetItem()
+        widget = RapidPointItem(row + 1, x, y, name)
+        widget.name_edited.connect(lambda text, item=item: self._rapid_point_name_edited(item, text))
+        widget.delete_clicked.connect(
+            lambda item=item: self.rapid_points_delete_requested.emit([self.rapid_points_list.row(item)])
+        )
+        item.setSizeHint(widget.sizeHint())
+        self.rapid_points_list.addItem(item)
+        self.rapid_points_list.setItemWidget(item, widget)
+
+    def _rapid_point_name_edited(self, item, text):
+        row = self.rapid_points_list.row(item)
+        if 0 <= row < len(self._rapid_points):
+            x, y, _ = self._rapid_points[row]
+            self._rapid_points[row] = (x, y, text)
+            self.rapid_point_renamed.emit(row, text)
+
+    def rapid_point_widget(self, row):
+        return self.rapid_points_list.itemWidget(self.rapid_points_list.item(row))
+
+    def selected_rapid_point_indices(self):
+        return sorted(
+            self.rapid_points_list.row(item)
+            for item in self.rapid_points_list.selectedItems()
+        )
+
+    def _rapid_points_selection_changed(self):
+        indices = self.selected_rapid_point_indices()
+        self.rapid_points_delete_button.setEnabled(bool(indices))
+        self.rapid_points_selection_changed.emit(indices)
+
+    def delete_selected_rapid_points(self):
+        indices = self.selected_rapid_point_indices()
+        if indices:
+            self.rapid_points_delete_requested.emit(indices)
+
+    def rapid_point_parameters(self):
+        """One parameter set per cast point, using the current rapid scan fields."""
+        return [
+            RapidScanPointParameters(
+                position_x=x,
+                position_y=y,
+                interferometer_center=self.rapid_interferometer_center.value(),
+                interferometer_distance=self.rapid_interferometer_distance.value(),
+                spectral_resolution=self.rapid_spectral_resolution.value(),
+                pixels_spectral_bandwidth=self.rapid_pixels_spectral_bandwidth.value(),
+                averaging=self.rapid_averaging.value(),
+                integration_time=self.rapid_integration_time.value(),
+                name=name,
+            )
+            for x, y, name in self._rapid_points
+        ]
+
     def _build_area_select_group(self):
         group = QGroupBox("Drift reference")
         form = QFormLayout(group)
+        form.setVerticalSpacing(4)
 
         self.drift_reference_area = QToolButton()
         self.drift_reference_area.setToolTip("Select reference area")
@@ -1550,7 +2103,6 @@ class ParameterPanel(QWidget):
         spin.setDecimals(decimals)
         spin.setSingleStep(0.1)
         spin.setFixedWidth(INPUT_WIDTH)
-        spin.setKeyboardTracking(False)
         spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
         return spin
 
@@ -1559,7 +2111,6 @@ class ParameterPanel(QWidget):
         spin.setObjectName("parameterSpinBox")
         spin.setRange(minimum, maximum)
         spin.setFixedWidth(INPUT_WIDTH)
-        spin.setKeyboardTracking(False)
         spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
         return spin
 
@@ -1926,6 +2477,10 @@ class StepScanGui(QMainWindow):
         self.parameter_panel.active_tab_changed.connect(self._update_overlay_tools_state)
         self.image_preview.scan_region_selected.connect(self._reference_area_selected)
         self.image_preview.overlay_drawn.connect(self._overlay_drawn)
+        self.image_preview.points_changed.connect(self.parameter_panel.set_rapid_points)
+        self.parameter_panel.rapid_points_delete_requested.connect(self.image_preview.delete_points)
+        self.parameter_panel.rapid_points_selection_changed.connect(self.image_preview.set_highlighted_points)
+        self.parameter_panel.rapid_point_renamed.connect(self.image_preview.set_point_name)
         self.image_preview.reference_area_deleted.connect(self.parameter_panel.clear_reference_area)
         self.image_preview.set_tip_marker_scale(0.5)
         for control in (
@@ -1950,34 +2505,41 @@ class StepScanGui(QMainWindow):
         left_layout.addWidget(controls)
 
         self.overlay_toolbar = self._build_overlay_toolbar()
+        self.spectrum_toolbar = self._build_spectrum_toolbar()
+        self.colormap_popup = ColormapPopup(self)
+        self.colormap_popup.colormap_changed.connect(self.image_preview.set_colormap)
+        self.colormap_popup.range_changed.connect(self.image_preview.set_color_range)
+        self.image_preview.color_range_changed.connect(self.colormap_popup.show_range)
 
         image_panel = QWidget()
         image_layout = QVBoxLayout(image_panel)
-        image_layout.setContentsMargins(0, 0, 0, 0)
-        
-        image_layout.addLayout(self._build_background_removal_button())
-        channel_layout = QHBoxLayout()
-        channel_layout.addStretch(1)
-        channel_layout.addWidget(QLabel("Channel"))
-        self.image_channel_selector = QComboBox()
-        self.image_channel_selector.addItems(["Z", "M1A", "M1P", "O2A"])
-        self.image_channel_selector.currentTextChanged.connect(self._display_image_channel)
-        channel_layout.addWidget(self.image_channel_selector)
-        channel_layout.addStretch(1)
-        image_layout.addWidget(self.image_preview, 1)
-        image_layout.addLayout(channel_layout)
+        image_layout.setContentsMargins(8, 0, 8, 0)
+        image_layout.setSpacing(12)
+
+        image_group = QGroupBox("Image")
+        image_group.setObjectName("displayGroup")
+        image_group_layout = QVBoxLayout(image_group)
+        image_group_layout.setContentsMargins(9, 0, 9, 0)
+        image_group_layout.addWidget(self.image_preview, 1)
+        image_splitter = QSplitter(Qt.Vertical)
+        image_splitter.setChildrenCollapsible(False)
+        image_splitter.setHandleWidth(10)
+        image_splitter.addWidget(self._with_side_toolbar(image_group, self.overlay_toolbar))
+        image_splitter.addWidget(
+            self._with_side_toolbar(self._build_spectrum_group(), self.spectrum_toolbar)
+        )
+        image_splitter.setStretchFactor(0, 3)
+        image_splitter.setStretchFactor(1, 1)
+        image_layout.addWidget(image_splitter, 1)
 
         main_layout = QGridLayout()
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
         main_layout.addWidget(left_panel, 0, 0)
         main_layout.addWidget(image_panel, 0, 1)
-        main_layout.addWidget(self.overlay_toolbar, 0, 2)
         main_layout.setColumnMinimumWidth(0, 360)
-        main_layout.setColumnMinimumWidth(2, 58)
         main_layout.setColumnStretch(0, 0)
         main_layout.setColumnStretch(1, 1)
-        main_layout.setColumnStretch(2, 0)
 
         container = QWidget()
         container.setLayout(main_layout)
@@ -1993,6 +2555,12 @@ class StepScanGui(QMainWindow):
         self.image_preview.mouse_position_changed.connect(self.position_status.setText)
         self.image_preview.set_parameters(self.parameter_panel.current_parameters())
         self._update_overlay_tools_state(self.parameter_panel.active_tab_name())
+        self._style_combo_popups()
+
+    def _style_combo_popups(self):
+        for combo in self.findChildren(QComboBox):
+            if not isinstance(combo, NoPopUpQComboBox):
+                style_combo_popup(combo, self.theme_colors, self.accent_color)
 
     def _reference_area_selected(self, parameters):
         panel = self.parameter_panel
@@ -2050,6 +2618,40 @@ class StepScanGui(QMainWindow):
     def reference_area_parameters(self):
         return self.parameter_panel.reference_area_parameters
 
+    @staticmethod
+    def _with_side_toolbar(content, toolbar):
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        layout.addWidget(content, 1)
+        layout.addWidget(toolbar)
+        return row
+
+    def _show_colormap_popup(self):
+        self.colormap_popup.apply_theme(self.theme_colors)
+        self.colormap_popup.show_beside(self.colormap_button)
+
+    def _show_channel_popup(self):
+        self.channel_popup.apply_theme(self.theme_colors)
+        self.channel_popup.show_beside(self.channel_button)
+
+    def _show_overlay_popup(self):
+        self.overlay_popup.apply_theme(self.theme_colors)
+        self.overlay_popup.show_beside(self.overlay_menu_button)
+
+    def _build_spectrum_toolbar(self):
+        panel = QFrame()
+        panel.setObjectName("overlayToolbar")
+        panel.setFrameShape(QFrame.StyledPanel)
+        panel.setFrameShadow(QFrame.Plain)
+        panel.setFixedWidth(58)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+        layout.addStretch(1)
+        return panel
+
     def _build_overlay_toolbar(self):
         panel = QFrame()
         panel.setObjectName("overlayToolbar")
@@ -2059,6 +2661,57 @@ class StepScanGui(QMainWindow):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
+
+        self.overlay_menu_button = QToolButton()
+        self.overlay_menu_button.setIcon(self._overlay_tool_icon("tools"))
+        self.overlay_menu_button.setIconSize(QPixmap(28, 28).size())
+        self.overlay_menu_button.setToolTip("Overlay tools")
+        self.overlay_menu_button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self.overlay_menu_button.setFixedSize(42, 42)
+        self.overlay_menu_button.clicked.connect(self._show_overlay_popup)
+        layout.addWidget(self.overlay_menu_button)
+
+        self.channel_button = QToolButton()
+        self.channel_button.setIcon(self._overlay_tool_icon("channel"))
+        self.channel_button.setIconSize(QPixmap(28, 28).size())
+        self.channel_button.setToolTip("Image channel")
+        self.channel_button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self.channel_button.setFixedSize(42, 42)
+        self.channel_button.clicked.connect(self._show_channel_popup)
+        layout.addWidget(self.channel_button)
+
+        self.correction_button = QToolButton()
+        self.correction_button.setIcon(self._overlay_tool_icon("correction"))
+        self.correction_button.setIconSize(QPixmap(28, 28).size())
+        self.correction_button.setToolTip("Image correction")
+        self.correction_button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self.correction_button.setFixedSize(42, 42)
+        self.correction_button.clicked.connect(self._show_correction_popup)
+        layout.addWidget(self.correction_button)
+        self._build_correction_popup()
+
+        self.channel_popup = FloatingPanel(self, "channelPopup")
+        channel_layout = QFormLayout(self.channel_popup)
+        channel_layout.setContentsMargins(12, 12, 12, 12)
+        self.image_channel_selector = QComboBox()
+        self.image_channel_selector.addItems(["Z", "M1A", "M1P", "O2A"])
+        self.image_channel_selector.setMinimumWidth(110)
+        self.image_channel_selector.currentTextChanged.connect(self._display_image_channel)
+        channel_layout.addRow("Channel", self.image_channel_selector)
+
+        self.colormap_button = QToolButton()
+        self.colormap_button.setIcon(self._overlay_tool_icon("colormap"))
+        self.colormap_button.setIconSize(QPixmap(28, 28).size())
+        self.colormap_button.setToolTip("Colormap and color scale")
+        self.colormap_button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self.colormap_button.setFixedSize(42, 42)
+        self.colormap_button.clicked.connect(self._show_colormap_popup)
+        layout.addWidget(self.colormap_button)
+
+        self.overlay_popup = FloatingPanel(self, "overlayPopup")
+        popup_layout = QVBoxLayout(self.overlay_popup)
+        popup_layout.setContentsMargins(8, 8, 8, 8)
+        popup_layout.setSpacing(4)
 
         self.overlay_button_group = QButtonGroup(self)
         self.overlay_button_group.setExclusive(True)
@@ -2074,24 +2727,31 @@ class StepScanGui(QMainWindow):
             button = OverlayToolButton()
             button.setIcon(self._overlay_tool_icon(tool))
             button.setIconSize(QPixmap(28, 28).size())
+            button.setText(label)
             button.setToolTip(f"{label} (double-click to keep active)")
             button.setCheckable(True)
-            button.setToolButtonStyle(Qt.ToolButtonIconOnly)
-            button.setFixedSize(42, 42)
+            button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            button.setMinimumSize(190, 38)
             button.clicked.connect(lambda checked=False, tool=tool: self._overlay_tool_clicked(tool))
             button.double_clicked.connect(lambda tool=tool: self._overlay_tool_locked(tool))
             self.overlay_button_group.addButton(button)
             self.overlay_tool_buttons[tool] = button
-            layout.addWidget(button)
+            popup_layout.addWidget(button)
 
         self.clear_overlays_button = QToolButton()
         self.clear_overlays_button.setIcon(self._overlay_tool_icon("clear"))
         self.clear_overlays_button.setIconSize(QPixmap(28, 28).size())
+        self.clear_overlays_button.setText("Clear all")
         self.clear_overlays_button.setToolTip("Clear all (keeps the reference area)")
-        self.clear_overlays_button.setToolButtonStyle(Qt.ToolButtonIconOnly)
-        self.clear_overlays_button.setFixedSize(42, 42)
+        self.clear_overlays_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.clear_overlays_button.setMinimumSize(190, 38)
         self.clear_overlays_button.clicked.connect(self.image_preview.clear_overlays)
-        layout.addWidget(self.clear_overlays_button)
+        popup_layout.addWidget(self.clear_overlays_button)
+
+        for button in (*self.overlay_tool_buttons.values(), self.clear_overlays_button):
+            button.clicked.connect(self.overlay_popup.close)
+        for button in self.overlay_tool_buttons.values():
+            button.double_clicked.connect(self.overlay_popup.close)
 
         reference_button = self.parameter_panel.drift_reference_area
         reference_button.setIcon(self._overlay_tool_icon("scan_region"))
@@ -2131,7 +2791,7 @@ class StepScanGui(QMainWindow):
     def _update_overlay_tools_state(self, tab_name):
         enabled = tab_name == "Rapid Scan"
         if hasattr(self, "overlay_toolbar"):
-            self.overlay_toolbar.setEnabled(enabled)
+            self.overlay_menu_button.setEnabled(enabled)
         self.image_preview.reference_editing_enabled = tab_name == "Overview Map"
         self.image_preview.set_overlay_editing_enabled(enabled)
         self.image_preview.set_active_tool(None)
@@ -2156,10 +2816,13 @@ class StepScanGui(QMainWindow):
             )
         )
 
+        if hasattr(self, "spectrum_plot"):
+            self._apply_spectrum_theme()
         if hasattr(self, "image_preview"):
             self.image_preview.set_theme_colors(self.theme_colors)
         if hasattr(self, "parameter_panel"):
             self.parameter_panel.set_theme_colors(self.theme_colors)
+        self._style_combo_popups()
         if hasattr(self, "style_actions"):
             for action_name, action in self.style_actions.items():
                 action.setIcon(self._color_swatch_icon(STYLE_ACCENTS[action_name][0]))
@@ -2178,6 +2841,14 @@ class StepScanGui(QMainWindow):
         if hasattr(self, "overlay_tool_buttons"):
             for tool, button in self.overlay_tool_buttons.items():
                 button.setIcon(self._overlay_tool_icon(tool))
+        if hasattr(self, "correction_button"):
+            self.correction_button.setIcon(self._overlay_tool_icon("correction"))
+            for tool, button in self.correction_buttons.items():
+                button.setIcon(self._overlay_tool_icon(tool))
+        if hasattr(self, "channel_button"):
+            self.channel_button.setIcon(self._overlay_tool_icon("channel"))
+        if hasattr(self, "overlay_menu_button"):
+            self.overlay_menu_button.setIcon(self._overlay_tool_icon("tools"))
         if hasattr(self, "clear_overlays_button"):
             self.clear_overlays_button.setIcon(self._overlay_tool_icon("clear"))
         if hasattr(self, "parameter_panel"):
@@ -2232,6 +2903,38 @@ class StepScanGui(QMainWindow):
             painter.setBrush(QColor("#f97316"))
             for point in (QPointF(14, 10), QPointF(10, 14), QPointF(14, 14), QPointF(18, 14), QPointF(14, 18)):
                 painter.drawEllipse(point, 1.8, 1.8)
+        elif tool == "correction":
+            painter.drawLine(QPointF(5, 20), QPointF(23, 8))
+            painter.setBrush(QColor("#f97316"))
+            for x, y in ((8, 11), (12, 21), (16, 12), (20, 19)):
+                painter.drawEllipse(QPointF(x, y), 1.8, 1.8)
+        elif tool == "line_level":
+            for i, y in enumerate((6, 10, 14, 18, 22)):
+                painter.setPen(QPen(QColor("#1d4ed8" if i % 2 == 0 else "#60a5fa"), 2))
+                painter.drawLine(QPointF(5, y), QPointF(23, y))
+        elif tool == "plane_level":
+            gradient = QLinearGradient(QPointF(5, 5), QPointF(23, 23))
+            gradient.setColorAt(0, QColor("#1d4ed8"))
+            gradient.setColorAt(1, QColor("#7dd3fc"))
+            painter.setBrush(gradient)
+            painter.drawRect(QRectF(5, 5, 18, 18))
+        elif tool == "channel":
+            for offset, color in ((0, "#f97316"), (4, self.accent_color), (8, self.theme_colors["text"])):
+                painter.setBrush(QColor(color))
+                painter.drawRoundedRect(QRectF(5, 5 + offset, 16, 8), 2, 2)
+        elif tool == "colormap":
+            gradient = QLinearGradient(QPointF(5, 0), QPointF(23, 0))
+            for position, color in ((0, "#440154"), (0.5, "#21918c"), (1, "#fde725")):
+                gradient.setColorAt(position, QColor(color))
+            painter.setBrush(gradient)
+            painter.drawRoundedRect(QRectF(5, 6, 18, 16), 3, 3)
+        elif tool == "tools":
+            painter.drawLine(QPointF(7, 21), QPointF(18, 10))
+            painter.setBrush(QColor(self.accent_color))
+            painter.drawEllipse(QPointF(21, 7), 3, 3)
+            painter.setBrush(QColor("#f97316"))
+            painter.drawEllipse(QPointF(7, 21), 2.4, 2.4)
+            painter.drawEllipse(QPointF(21, 21), 2.4, 2.4)
         elif tool == "clear":
             painter.drawLine(QPointF(19, 4), QPointF(14, 13))
             painter.setBrush(QColor(self.accent_color))
@@ -2355,32 +3058,77 @@ class StepScanGui(QMainWindow):
 
         return box
 
-    def _build_background_removal_button(self):
-        self.bg_removal_button = QPushButton("Background removal")
-        self.bg_removal_button.setCheckable(True)
-        self.bg_removal_button.setToolTip(
-            "Subtract a plane (BackgroundPolyFit, x/y order 1) from the displayed image"
-        )
-        self.bg_removal_button.toggled.connect(self._processing_toggled)
+    def _build_spectrum_group(self):
+        group = QGroupBox("Spectrum")
+        group.setObjectName("displayGroup")
+        layout = QVBoxLayout(group)
+        layout.setContentsMargins(9, 0, 9, 0)
+        if pg is None:
+            self.spectrum_plot = None
+            layout.addWidget(QLabel("Install pyqtgraph to show spectra"))
+        else:
+            self.spectrum_plot = RoundedPlotWidget()
+            self.spectrum_plot.getPlotItem().layout.setContentsMargins(12, 14, 12, 8)
+            self.spectrum_plot.setMinimumHeight(60)
+            self.spectrum_plot.setLabel("bottom", "Wavenumber", units="cm⁻¹")
+            self.spectrum_plot.setLabel("left", "Amplitude", units="a.u.")
+            self.spectrum_plot.addLegend()
+            layout.addWidget(self.spectrum_plot)
+            self._apply_spectrum_theme()
+        return group
 
-        self.line_level_button = QPushButton("Line level")
-        self.line_level_button.setCheckable(True)
-        self.line_level_button.setToolTip("Apply LineLevel (median) to the displayed image")
-        self.line_level_button.toggled.connect(self._processing_toggled)
+    def _apply_spectrum_theme(self):
+        if self.spectrum_plot is not None:
+            self.spectrum_plot.setBackground(self.theme_colors["card"])
+            for axis in ("bottom", "left"):
+                self.spectrum_plot.getAxis(axis).setPen(self.theme_colors["text"])
+                self.spectrum_plot.getAxis(axis).setTextPen(self.theme_colors["text"])
 
-        checked_style = (
-            "QPushButton:checked { background-color: #2e7d32; color: white; "
-            "font-weight: bold; }"
-        )
-        self.line_level_button.setStyleSheet(checked_style)
-        self.bg_removal_button.setStyleSheet(checked_style)
+    def _plot_spectrum(self, result):
+        if self.spectrum_plot is None:
+            return
+        self.spectrum_plot.clear()
+        data = result.get("spectra") or result.get("interferograms") or {}
+        x = data.get("Wavenumber") if hasattr(data, "get") else None
+        x = None if x is None else np.ravel(np.asarray(x, dtype=float))
+        channels = [
+            name for name in data
+            if name.startswith("O") and name.endswith("A")
+        ] or [name for name in data if name != "Wavenumber"]
+        for index, name in enumerate(channels):
+            y = np.ravel(np.asarray(data[name], dtype=float))
+            if y.size < 2:
+                continue
+            xs = x if x is not None and x.size == y.size else np.arange(y.size)
+            self.spectrum_plot.plot(xs, y, pen=pg.mkPen(pg.intColor(index), width=2), name=name)
 
-        layout = QHBoxLayout()
-        layout.setContentsMargins(8, 8, 8, 0)
-        layout.addWidget(self.line_level_button)
-        layout.addWidget(self.bg_removal_button)
-        layout.addStretch(1)
-        return layout
+    def _build_correction_popup(self):
+        self.correction_popup = FloatingPanel(self, "correctionPopup")
+        layout = QVBoxLayout(self.correction_popup)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(4)
+        self.correction_buttons = {}
+        for tool, label, tip in (
+            ("line_level", "Line levelling", "Apply median line levelling to the displayed image"),
+            ("plane_level", "Plane levelling", "Subtract a fitted plane (x and y order 1)"),
+        ):
+            button = QToolButton()
+            button.setIcon(self._overlay_tool_icon(tool))
+            button.setIconSize(QPixmap(28, 28).size())
+            button.setText(label)
+            button.setToolTip(tip)
+            button.setCheckable(True)
+            button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            button.setMinimumSize(190, 38)
+            button.toggled.connect(self._processing_toggled)
+            self.correction_buttons[tool] = button
+            layout.addWidget(button)
+        self.line_level_button = self.correction_buttons["line_level"]
+        self.plane_level_button = self.correction_buttons["plane_level"]
+
+    def _show_correction_popup(self):
+        self.correction_popup.apply_theme(self.theme_colors)
+        self.correction_popup.show_beside(self.correction_button)
 
     def get_image(self):
         panel = self.parameter_panel
@@ -2487,6 +3235,7 @@ class StepScanGui(QMainWindow):
     def _single_measurement_succeeded(self, image_data, elapsed_seconds):
         if getattr(self, "_measurement_is_fourier", False):
             self.spectrum_data = image_data
+            self._plot_spectrum(image_data)
             self.status_field_2.setText("Measured: Fourier spectrum")
             self.status_field_3.setText(f"{elapsed_seconds / 60.0:.1f} min")
             self.status_field_4.setText(f"{self._measurement_label} complete")
@@ -2542,15 +3291,15 @@ class StepScanGui(QMainWindow):
 
     def _display_data(self, data):
         line_level = self.line_level_button.isChecked()
-        background = self.bg_removal_button.isChecked()
-        if not (line_level or background):
+        plane = self.plane_level_button.isChecked()
+        if not line_level and not plane:
             return data
         if BackgroundPolyFit is None or LineLevel is None:
             raise RuntimeError("Image processing requires pySNOM, which is not installed.")
         result = np.asarray(data, dtype=float)
         if line_level:
             result = self._transform_result(LineLevel(method="median").transform(result))
-        if background:
+        if plane:
             result = self._transform_result(
                 BackgroundPolyFit(xorder=1, yorder=1).transform(result)
             )
@@ -2560,8 +3309,7 @@ class StepScanGui(QMainWindow):
     def _transform_result(output):
         return output[0] if isinstance(output, tuple) else output
 
-    @Slot(bool)
-    def _processing_toggled(self, checked):
+    def _processing_toggled(self, *_):
         channel = self.image_channel_selector.currentText()
         if not self._image_channels or channel not in self._image_channels:
             return
@@ -2570,24 +3318,24 @@ class StepScanGui(QMainWindow):
                 self._display_data(self._image_channels[channel]), channel
             )
         except Exception as error:
-            for button in (self.line_level_button, self.bg_removal_button):
-                button.blockSignals(True)
-                button.setChecked(False)
-                button.blockSignals(False)
+            self._reset_corrections()
             self.status_field_4.setText("Image processing failed")
             QMessageBox.warning(self, "Image processing failed", str(error))
             return
-        applied = [
-            name
-            for name, button in (
-                ("line level", self.line_level_button),
-                ("background removal", self.bg_removal_button),
-            )
-            if button.isChecked()
-        ]
+        applied = []
+        if self.line_level_button.isChecked():
+            applied.append("line levelling")
+        if self.plane_level_button.isChecked():
+            applied.append("plane levelling")
         self.status_field_4.setText(
             "Applied: " + ", ".join(applied) if applied else "Showing original data"
         )
+
+    def _reset_corrections(self):
+        for button in self.correction_buttons.values():
+            button.blockSignals(True)
+            button.setChecked(False)
+            button.blockSignals(False)
 
     @Slot(str)
     def _single_measurement_failed(self, message):

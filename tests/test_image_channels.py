@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
 
@@ -40,20 +40,16 @@ class ImageChannelTests(unittest.TestCase):
         QTest.mouseRelease(preview, Qt.LeftButton, pos=center + offset)
         self.assertIsNotNone(panel.reference_area_parameters)
 
-    def test_channel_controls_are_centered_below_preview(self):
+    def test_channel_selector_opens_from_sidebar_button(self):
         self.window.show()
         self.app.processEvents()
-        selector = self.window.image_channel_selector
-        panel = selector.parentWidget()
-        label = next(label for label in panel.findChildren(QLabel) if label.text() == "Channel")
-        preview = self.window.image_preview
-
-        self.assertGreater(selector.y(), preview.geometry().bottom())
-        self.assertAlmostEqual(
-            (label.geometry().left() + selector.geometry().right()) / 2,
-            panel.rect().center().x(),
-            delta=1,
-        )
+        popup = self.window.channel_popup
+        self.assertFalse(popup.isVisible())
+        self.window.channel_button.click()
+        self.app.processEvents()
+        self.assertTrue(popup.isVisible())
+        self.assertIs(self.window.image_channel_selector.parentWidget(), popup)
+        self.assertLess(popup.geometry().right(), self.window.channel_button.mapToGlobal(QPoint(0, 0)).x())
 
     def test_tip_position_marker_tracks_physical_coordinates(self):
         self.window.show()
@@ -86,26 +82,26 @@ class ImageChannelTests(unittest.TestCase):
                 self.assertNotEqual(pixel(initial, point), pixel(outside, point))
         self.assertEqual(pixel(initial, center + QPointF(13, 13)), pixel(outside, center + QPointF(13, 13)))
 
-        preview.set_tip_position(50.3, 50.2)
+        preview.set_tip_position(50.4, 50.3)
         updated = image()
         new_position = preview._phys_to_screen(preview.tip_position)
         self.assertNotEqual(pixel(updated, new_position), pixel(outside, new_position))
         self.assertEqual(pixel(updated, center), pixel(outside, center))
-        self.assertEqual(preview.tip_position, QPointF(50.3, 50.2))
+        self.assertEqual(preview.tip_position, QPointF(50.4, 50.3))
         self.assertEqual(preview.overlays, [])
         self.assertEqual(self.window.overview_map_parameters.scanner_position_x, 50)
 
         self.window.parameter_panel.scanner_position_x.setValue(51)
-        self.assertEqual(preview.tip_position, QPointF(50.3, 50.2))
+        self.assertEqual(preview.tip_position, QPointF(50.4, 50.3))
         with self.assertRaises(ValueError):
             preview.set_tip_position(float("nan"), 50)
-        self.assertEqual(preview.tip_position, QPointF(50.3, 50.2))
+        self.assertEqual(preview.tip_position, QPointF(50.4, 50.3))
 
     def test_theme_and_accent_switch_preserves_scan_state(self):
         self._draw_reference()
         panel = self.window.parameter_panel
         panel.scanner_position_x.setValue(42)
-        lock = panel.drift_reference_position_lock
+        lock = panel._lock_buttons[0]
         lock.click()
         parameters = panel.current_parameters()
         dark_icon = lock.icon().pixmap(22, 22).toImage()

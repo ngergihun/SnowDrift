@@ -138,7 +138,7 @@ class ScanParametersTests(unittest.TestCase):
                 "scanner_position_x", "scanner_position_y",
                 "scan_area_x", "scan_area_y",
                 "pixel_area_x", "pixel_area_y",
-                "integration_time", "rotation",
+                "integration_time", "rotation", "name",
             },
         )
         basic = BasicScanParameters(scanner_position_x=12, scan_area_y=4)

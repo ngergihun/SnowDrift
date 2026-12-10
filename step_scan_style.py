@@ -82,19 +82,21 @@ QTabBar::tab:hover {
 QGroupBox {
     border: 1px solid $card_border;
     border-radius: 6px;
-    margin-top: 16px;
-    padding: 16px 10px 10px 10px;
+    margin-top: 0;
+    padding: 28px 10px 10px 10px;
     background-color: $card;
     font-weight: 600;
     color: $section_title;
 }
+QGroupBox#displayGroup {
+    padding: 22px 10px 4px 10px;
+}
 QGroupBox::title {
-    subcontrol-origin: margin;
+    subcontrol-origin: padding;
     subcontrol-position: top left;
-    left: 10px;
-    padding: 0 6px;
+    left: 6px;
+    top: 4px;
     color: $section_title;
-    background-color: $card;
 }
 QLabel {
     color: $text;
@@ -110,6 +112,39 @@ QDoubleSpinBox, QSpinBox, QComboBox, QLineEdit {
     color: $input_text;
     selection-background-color: $accent;
     selection-color: #ffffff;
+}
+QListWidget {
+    border: 1px solid $input_border;
+    border-radius: 3px;
+    background-color: $input;
+    color: $input_text;
+    selection-background-color: $accent;
+    selection-color: #ffffff;
+}
+QListWidget#rapidPointsList::item {
+    border-bottom: 1px solid $card_border;
+}
+QListWidget#rapidPointsList::item:selected {
+    background-color: $accent_container;
+}
+QLabel#pointIndex {
+    color: $muted;
+    font-weight: 600;
+}
+QLabel#pointCoordinates {
+    color: $muted;
+    font-size: 11px;
+}
+QLineEdit#pointName {
+    min-height: 18px;
+    padding: 1px 6px;
+}
+QToolButton#pointDeleteButton {
+    border: none;
+    color: $muted;
+}
+QToolButton#pointDeleteButton:hover {
+    color: #ef4444;
 }
 QDoubleSpinBox:focus, QSpinBox:focus, QComboBox:focus, QLineEdit:focus {
     border: 1px solid $accent;
