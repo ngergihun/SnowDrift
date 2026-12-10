@@ -51,6 +51,69 @@ class ImageChannelTests(unittest.TestCase):
         self.assertIs(self.window.image_channel_selector.parentWidget(), popup)
         self.assertLess(popup.geometry().right(), self.window.channel_button.mapToGlobal(QPoint(0, 0)).x())
 
+    def test_spectrum_channel_selector_opens_from_spectrum_toolbar(self):
+        self.window.show()
+        self.app.processEvents()
+        button = self.window.spectrum_channel_button
+        self.assertIs(button.parentWidget(), self.window.spectrum_toolbar)
+        popup = self.window.spectrum_channel_popup
+        self.assertFalse(popup.isVisible())
+        self.assertFalse(self.window.spectrum_channel_selector.isEnabled())
+        button.click()
+        self.app.processEvents()
+        self.assertTrue(popup.isVisible())
+        self.assertIs(self.window.spectrum_channel_selector.parentWidget(), popup)
+        self.assertLess(popup.geometry().right(), button.mapToGlobal(QPoint(0, 0)).x())
+
+    def _fourier_result(self, channels=("O1A", "O1P", "O2A", "O2P", "O3A")):
+        wavenumber = np.linspace(500.0, 2500.0, 8)
+        spectra = {"Row": np.zeros(8), "Wavenumber": wavenumber}
+        for index, name in enumerate(channels):
+            spectra[name] = np.full(8, float(index + 1))
+        return {"interferograms": {"M": np.arange(8.0)}, "spectra": spectra}
+
+    def _plotted(self):
+        items = self.window.spectrum_plot.getPlotItem().listDataItems()
+        self.assertEqual(len(items), 1)
+        x, y = items[0].getData()
+        return items[0].name(), x, y
+
+    def test_spectrum_channel_selector_switches_plotted_channel(self):
+        window = self.window
+        window._plot_spectrum(self._fourier_result())
+        selector = window.spectrum_channel_selector
+        self.assertTrue(selector.isEnabled())
+        self.assertEqual(
+            [selector.itemText(i) for i in range(selector.count())],
+            ["O1A", "O1P", "O2A", "O2P", "O3A"],
+        )
+        name, x, y = self._plotted()
+        self.assertEqual(name, "O2A")
+        self.assertEqual(x[0], 500.0)
+        self.assertTrue(np.all(y == 3.0))
+        self.assertEqual(window.spectrum_plot.getAxis("left").labelText, "Amplitude")
+        for axis in ("bottom", "left"):
+            plot_axis = window.spectrum_plot.getAxis(axis)
+            self.assertFalse(plot_axis.autoSIPrefix)
+            self.assertEqual(plot_axis.autoSIPrefixScale, 1.0)
+        self.assertIn("(cm⁻¹)", window.spectrum_plot.getAxis("bottom").labelString())
+        self.assertIn("(a.u.)", window.spectrum_plot.getAxis("left").labelString())
+
+        selector.setCurrentText("O1P")
+        name, _, y = self._plotted()
+        self.assertEqual(name, "O1P")
+        self.assertTrue(np.all(y == 2.0))
+        self.assertEqual(window.spectrum_plot.getAxis("left").labelText, "Phase")
+        self.assertEqual(window.status_field_2.text(), "Spectrum: O1P")
+
+        # A new measurement keeps the chosen channel when it is available...
+        window._plot_spectrum(self._fourier_result())
+        self.assertEqual(self._plotted()[0], "O1P")
+        # ...and falls back to the first amplitude channel otherwise.
+        window._plot_spectrum(self._fourier_result(channels=("O0P", "O4A", "O5A")))
+        self.assertEqual(selector.currentText(), "O4A")
+        self.assertEqual(self._plotted()[0], "O4A")
+
     def test_tip_position_marker_tracks_physical_coordinates(self):
         self.window.show()
         self.app.processEvents()
@@ -209,6 +272,37 @@ class ImageChannelTests(unittest.TestCase):
         self.assertEqual(factory.call_args.kwargs["LaserSourceTargetWavelength"], 1.5)
         measurement.scan.assert_called_once_with()
         measurement.wait_for_scan.assert_called_once_with()
+
+    def test_measure_single_without_connection_plots_simulated_spectrum(self):
+        window = self.window
+        with patch("step_scan_app.QMessageBox.warning") as warning:
+            window.get_image_button.click()
+        warning.assert_not_called()
+        self.assertIsNone(window._measurement_thread)
+        selector = window.spectrum_channel_selector
+        self.assertTrue(selector.isEnabled())
+        self.assertEqual(
+            [selector.itemText(i) for i in range(selector.count())],
+            [f"O{h}{kind}" for h in range(6) for kind in "AP"],
+        )
+        self.assertEqual(selector.currentText(), "O2A")
+        name, x, y = self._plotted()
+        self.assertEqual(name, "O2A")
+        self.assertEqual((x.size, y.size), (1200, 1200))
+        self.assertAlmostEqual(x[1], 2.5492221264030612)
+        self.assertAlmostEqual(y[0], 0.28758845)
+        self.assertEqual(window.status_field_4.text(), "Measure Single (simulated) complete")
+
+        selector.setCurrentText("O3P")
+        self.assertEqual(self._plotted()[0], "O3P")
+
+    def test_simulated_spectrum_load_failure_is_reported(self):
+        with patch("step_scan_app.SIMULATED_SPECTRUM_FILE", "missing.txt"), \
+                patch("step_scan_app.QMessageBox.warning") as warning:
+            self.window.get_image_button.click()
+        warning.assert_called_once()
+        self.assertEqual(self.window.status_field_4.text(), "Simulated spectrum failed")
+        self.assertFalse(self.window.spectrum_channel_selector.isEnabled())
 
     def test_overview_start_without_connection_shows_simulated_gwy_scan(self):
         panel = self.window.parameter_panel

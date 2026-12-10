@@ -77,6 +77,9 @@ LEFT_PANEL_WIDTH = 520
 MIN_OVERLAY_SPACING_UM = 0.005
 DEFAULT_OVERLAY_POINT_COUNT = 4
 PAINT_GRID_SPACING_UM = 0.05
+# Columns of nano-FTIR data that are axes or indices, not signal channels.
+SPECTRUM_AXIS_COLUMNS = {"Wavenumber", "Row", "Column", "Omega", "Run", "Depth", "M"}
+DEFAULT_SPECTRUM_CHANNEL = "O2A"
 
 
 class InstrumentConnectionWorker(QObject):
@@ -308,6 +311,12 @@ class StepScanParameters(WhiteLightScanParameters):
 
 
 SIMULATED_OVERVIEW_FILE = Path(__file__).resolve().parent / "test_image.gwy"
+SIMULATED_SPECTRUM_FILE = (
+    Path(__file__).resolve().parent
+    / "test_spectrumdata"
+    / "2025-02-01 210211 NF S TiO2-Ta2O5-850-air-s1-dark"
+    / "2025-02-01 210211 NF S NORM TiO2-Ta2O5-850-air-s1-dark Spectra.txt"
+)
 DEFAULT_VIEW_SIZE_UM = 5.0
 MIN_VIEW_SIZE_UM = 0.05
 MAX_VIEW_SIZE_UM = 100.0
@@ -1467,6 +1476,17 @@ def read_simulated_overview(path, settings):
     return data, parameters
 
 
+def read_simulated_spectrum(path):
+    """Read a neaSNOM spectrum file into the result format of a Fourier scan."""
+    from pySNOM.readers import NeaSpectralReader
+
+    data, _ = NeaSpectralReader(str(path)).read()
+    spectra = {name: np.asarray(values, dtype=float) for name, values in data.items()}
+    if not any(name not in SPECTRUM_AXIS_COLUMNS for name in spectra):
+        raise ValueError("No spectral channels found in the file.")
+    return {"interferograms": None, "spectra": spectra}
+
+
 def style_combo_popup(combo, colors, highlight):
     """Theme the dropdown list of a combo box, which Qt draws in a separate window."""
     combo.view().setStyleSheet(
@@ -2423,6 +2443,7 @@ class StepScanGui(QMainWindow):
         self._measurement_label = "Measure Single"
         self._measurement_is_fourier = False
         self.spectrum_data = None
+        self._spectrum_channels_data = {}
         self._measurement_parameters = None
         self._image_channels = {}
         self.overlay_tool_buttons = {}
@@ -2640,6 +2661,10 @@ class StepScanGui(QMainWindow):
         self.overlay_popup.apply_theme(self.theme_colors)
         self.overlay_popup.show_beside(self.overlay_menu_button)
 
+    def _show_spectrum_channel_popup(self):
+        self.spectrum_channel_popup.apply_theme(self.theme_colors)
+        self.spectrum_channel_popup.show_beside(self.spectrum_channel_button)
+
     def _build_spectrum_toolbar(self):
         panel = QFrame()
         panel.setObjectName("overlayToolbar")
@@ -2649,6 +2674,26 @@ class StepScanGui(QMainWindow):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
+
+        self.spectrum_channel_button = QToolButton()
+        self.spectrum_channel_button.setIcon(self._overlay_tool_icon("channel"))
+        self.spectrum_channel_button.setIconSize(QPixmap(28, 28).size())
+        self.spectrum_channel_button.setToolTip("Spectrum channel")
+        self.spectrum_channel_button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self.spectrum_channel_button.setFixedSize(42, 42)
+        self.spectrum_channel_button.clicked.connect(self._show_spectrum_channel_popup)
+        layout.addWidget(self.spectrum_channel_button)
+
+        self.spectrum_channel_popup = FloatingPanel(self, "spectrumChannelPopup")
+        channel_layout = QFormLayout(self.spectrum_channel_popup)
+        channel_layout.setContentsMargins(12, 12, 12, 12)
+        self.spectrum_channel_selector = QComboBox()
+        self.spectrum_channel_selector.setMinimumWidth(110)
+        self.spectrum_channel_selector.setEnabled(False)
+        self.spectrum_channel_selector.setToolTip("Measure a spectrum to choose its channel")
+        self.spectrum_channel_selector.currentTextChanged.connect(self._display_spectrum_channel)
+        channel_layout.addRow("Channel", self.spectrum_channel_selector)
+
         layout.addStretch(1)
         return panel
 
@@ -2847,6 +2892,8 @@ class StepScanGui(QMainWindow):
                 button.setIcon(self._overlay_tool_icon(tool))
         if hasattr(self, "channel_button"):
             self.channel_button.setIcon(self._overlay_tool_icon("channel"))
+        if hasattr(self, "spectrum_channel_button"):
+            self.spectrum_channel_button.setIcon(self._overlay_tool_icon("channel"))
         if hasattr(self, "overlay_menu_button"):
             self.overlay_menu_button.setIcon(self._overlay_tool_icon("tools"))
         if hasattr(self, "clear_overlays_button"):
@@ -3072,6 +3119,10 @@ class StepScanGui(QMainWindow):
             self.spectrum_plot.setMinimumHeight(60)
             self.spectrum_plot.setLabel("bottom", "Wavenumber", units="cm⁻¹")
             self.spectrum_plot.setLabel("left", "Amplitude", units="a.u.")
+            for axis in ("bottom", "left"):
+                # Keep the units as written (cm⁻¹, a.u., rad) instead of
+                # rescaling them with SI prefixes such as kcm⁻¹.
+                self.spectrum_plot.getAxis(axis).enableAutoSIPrefix(False)
             self.spectrum_plot.addLegend()
             layout.addWidget(self.spectrum_plot)
             self._apply_spectrum_theme()
@@ -3083,24 +3134,78 @@ class StepScanGui(QMainWindow):
             for axis in ("bottom", "left"):
                 self.spectrum_plot.getAxis(axis).setPen(self.theme_colors["text"])
                 self.spectrum_plot.getAxis(axis).setTextPen(self.theme_colors["text"])
+            if getattr(self, "_spectrum_channels_data", None):
+                # Redraw so the curve picks up the new accent colour.
+                self._draw_spectrum_channel(self.spectrum_channel_selector.currentText())
+
+    @staticmethod
+    def _spectrum_channels(data):
+        """Plottable signal channels of a spectrum result, in measurement order."""
+        channels = []
+        for name in data:
+            if name in SPECTRUM_AXIS_COLUMNS:
+                continue
+            try:
+                values = np.ravel(np.asarray(data[name], dtype=float))
+            except (TypeError, ValueError):
+                continue
+            if values.size >= 2:
+                channels.append(name)
+        return channels
+
+    @staticmethod
+    def _default_spectrum_channel(channels):
+        if DEFAULT_SPECTRUM_CHANNEL in channels:
+            return DEFAULT_SPECTRUM_CHANNEL
+        amplitudes = [name for name in channels if name.startswith("O") and name.endswith("A")]
+        return (amplitudes or channels or [""])[0]
 
     def _plot_spectrum(self, result):
+        """Store a Fourier result, list its channels and plot the selected one."""
+        data = result.get("spectra") or result.get("interferograms") or {}
+        if not hasattr(data, "get"):
+            data = {}
+        channels = self._spectrum_channels(data)
+        selected = self.spectrum_channel_selector.currentText()
+        if selected not in channels:
+            selected = self._default_spectrum_channel(channels)
+        self._spectrum_channels_data = data
+        self.spectrum_channel_selector.blockSignals(True)
+        self.spectrum_channel_selector.clear()
+        self.spectrum_channel_selector.addItems(channels)
+        self.spectrum_channel_selector.setCurrentText(selected)
+        self.spectrum_channel_selector.blockSignals(False)
+        self.spectrum_channel_selector.setEnabled(bool(channels))
+        self.spectrum_channel_selector.setToolTip(
+            "Spectrum channel" if channels else "Measure a spectrum to choose its channel"
+        )
+        self._draw_spectrum_channel(selected)
+
+    @Slot(str)
+    def _display_spectrum_channel(self, channel):
+        if not channel or not self._spectrum_channels_data:
+            return
+        self._draw_spectrum_channel(channel)
+        self.status_field_2.setText(f"Spectrum: {channel}")
+
+    def _draw_spectrum_channel(self, channel):
         if self.spectrum_plot is None:
             return
         self.spectrum_plot.clear()
-        data = result.get("spectra") or result.get("interferograms") or {}
-        x = data.get("Wavenumber") if hasattr(data, "get") else None
+        data = self._spectrum_channels_data
+        if channel not in data:
+            return
+        y = np.ravel(np.asarray(data[channel], dtype=float))
+        x = data.get("Wavenumber")
         x = None if x is None else np.ravel(np.asarray(x, dtype=float))
-        channels = [
-            name for name in data
-            if name.startswith("O") and name.endswith("A")
-        ] or [name for name in data if name != "Wavenumber"]
-        for index, name in enumerate(channels):
-            y = np.ravel(np.asarray(data[name], dtype=float))
-            if y.size < 2:
-                continue
-            xs = x if x is not None and x.size == y.size else np.arange(y.size)
-            self.spectrum_plot.plot(xs, y, pen=pg.mkPen(pg.intColor(index), width=2), name=name)
+        xs = x if x is not None and x.size == y.size else np.arange(y.size)
+        is_phase = channel.endswith("P")
+        self.spectrum_plot.setLabel(
+            "left", "Phase" if is_phase else "Amplitude", units="rad" if is_phase else "a.u."
+        )
+        self.spectrum_plot.plot(
+            xs, y, pen=pg.mkPen(self.accent_color, width=2), name=channel
+        )
 
     def _build_correction_popup(self):
         self.correction_popup = FloatingPanel(self, "correctionPopup")
@@ -3132,6 +3237,9 @@ class StepScanGui(QMainWindow):
 
     def get_image(self):
         panel = self.parameter_panel
+        if not self.connected:
+            self._show_simulated_spectrum()
+            return
         if panel.active_tab_name() == "Rapid Scan":
             self._start_measurement(
                 panel.current_parameters(), fourier_parameters=panel.rapid_scan_parameters()
@@ -3160,6 +3268,21 @@ class StepScanGui(QMainWindow):
         self._measurement_is_fourier = False
         self._measurement_parameters = parameters
         self._single_measurement_succeeded(data, 0.0)
+
+    def _show_simulated_spectrum(self):
+        """Without an instrument, Measure Single loads a recorded spectrum."""
+        if self._measurement_thread is not None:
+            self.status_field_4.setText("Measurement in progress")
+            return
+        try:
+            result = read_simulated_spectrum(SIMULATED_SPECTRUM_FILE)
+        except Exception as error:
+            self.status_field_4.setText("Simulated spectrum failed")
+            QMessageBox.warning(self, "Measure Single", f"Could not load simulated spectrum: {error}")
+            return
+        self._measurement_label = "Measure Single (simulated)"
+        self._measurement_is_fourier = True
+        self._single_measurement_succeeded(result, 0.0)
 
     def start_reference_scan(self):
         reference = self.reference_area_parameters
