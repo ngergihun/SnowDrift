@@ -1,7 +1,8 @@
 import asyncio
+import math
 import os
 import sys
-from threading import Event
+from threading import Event, Thread
 from time import monotonic, sleep
 
 import numpy as np
@@ -72,6 +73,183 @@ def _find_nea_tools_connect_path(site_module):
         if os.path.isfile(candidate):
             return candidate
     raise ModuleNotFoundError("Could not find nea_tools.utils.connect")
+
+def _as_seconds(value):
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
+
+
+# Travel of the interferometer mirror (um): every mirror position, and both
+# ends of an interferometer range, lie within it.
+MIRROR_POSITION_MIN = 0.0
+MIRROR_POSITION_MAX = 800.0
+
+
+def interferometer_range(center, distance):
+    """(low, high) mirror positions (um) of an interferogram of `distance`
+    um around `center`: center -/+ distance / 2, each kept within
+    MIRROR_POSITION_MIN..MIRROR_POSITION_MAX."""
+    center, distance = float(center), float(distance)
+    if not math.isfinite(center) or not math.isfinite(distance) or distance < 0:
+        raise ValueError(f"Invalid interferometer range: center {center}, distance {distance}.")
+
+    def clamp(value):
+        return min(max(value, MIRROR_POSITION_MIN), MIRROR_POSITION_MAX)
+
+    return clamp(center - distance / 2.0), clamp(center + distance / 2.0)
+
+
+TIP_APPROACHING = "approaching"
+TIP_IN_CONTACT = "contact"
+TIP_RETRACTED = "retracted"
+
+
+def read_tip_state(context):
+    """The tip state from the SDK's Logic flags: approaching, in contact with
+    the sample, or neither, i.e. retracted / sample departed."""
+    logic = context.Logic
+    if logic.IsApproachingSample:
+        return TIP_APPROACHING
+    if logic.IsInContactWithSample:
+        return TIP_IN_CONTACT
+    return TIP_RETRACTED
+
+
+class TipStateMonitor:
+    """Poll the tip state in a background thread while connected.
+
+    `callback(state)` is called with the first state read and then whenever
+    it changes (TIP_APPROACHING, TIP_IN_CONTACT or TIP_RETRACTED). Errors
+    while reading, e.g. during disconnect, are ignored and keep the last
+    state, so monitoring never disturbs the instrument.
+    """
+
+    def __init__(self, context, callback, interval=0.5):
+        self._context = context
+        self._callback = callback
+        self._interval = interval
+        self._stop = Event()
+        self._thread = None
+        self.state = None
+
+    def start(self):
+        if self._thread is not None:
+            return self
+        self._stop.clear()
+        self._thread = Thread(target=self._run, name="TipStateMonitor", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    def poll(self):
+        """Read the state once and report it if it changed."""
+        try:
+            state = read_tip_state(self._context)
+        except Exception:
+            return self.state
+        if state != self.state:
+            self.state = state
+            self._callback(state)
+        return state
+
+    def _run(self):
+        while not self._stop.is_set():
+            self.poll()
+            self._stop.wait(self._interval)
+
+
+class ScanProgressMonitor:
+    """Report the progress of a running scan from a background thread.
+
+    While the scan runs, `callback(fraction, remaining_seconds)` is called
+    every `interval` seconds. The fraction is the SDK's route progress
+    (context.Microscope.Py.RouteProgress, 0..1). The remaining time comes
+    from the scan's expected duration, or, when that is unknown, is
+    extrapolated from the time spent so far (None until progress starts).
+    Nothing is reported until the scan reports that it is scanning, so a
+    progress value left over from an earlier scan is not shown. Errors while
+    reading progress are ignored: progress is informative and must never
+    disturb the scan.
+
+    Use it around the wait for the scan:
+
+        with ScanProgressMonitor(measurement, context, callback):
+            measurement.wait_for_scan()
+    """
+
+    def __init__(self, measurement, context, callback, interval=0.5):
+        self._measurement = measurement
+        self._context = context
+        self._callback = callback
+        self._interval = interval
+        self._stop = Event()
+        self._thread = None
+        self._scan_started = None
+
+    def __enter__(self):
+        self._stop.clear()
+        self._thread = Thread(target=self._run, name="ScanProgressMonitor", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc_info):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        return False
+
+    def _duration(self):
+        duration = _as_seconds(getattr(self._measurement, "duration", None))
+        if duration is not None:
+            return duration
+        try:
+            return _as_seconds(self._measurement.scanparameters.Duration.TotalSeconds)
+        except Exception:
+            return None
+
+    def _is_scanning(self):
+        try:
+            return bool(self._measurement.is_scanning)
+        except Exception:
+            return True
+
+    def read(self):
+        """(fraction, remaining seconds or None), or None while not scanning."""
+        if not self._is_scanning():
+            return None
+        now = monotonic()
+        if self._scan_started is None:
+            self._scan_started = now
+        fraction = float(self._context.Microscope.Py.RouteProgress)
+        if not math.isfinite(fraction):
+            return None
+        fraction = min(max(fraction, 0.0), 1.0)
+        duration = self._duration()
+        if duration is not None:
+            remaining = (1.0 - fraction) * duration
+        elif fraction > 0:
+            remaining = (now - self._scan_started) * (1.0 - fraction) / fraction
+        else:
+            remaining = None
+        return fraction, remaining
+
+    def _run(self):
+        while not self._stop.wait(self._interval):
+            try:
+                progress = self.read()
+            except Exception:
+                continue
+            if progress is not None:
+                self._callback(*progress)
+
 
 class neaSNOM():
     def __init__(self, path_to_dll, fingerprint, host="nea-server"):

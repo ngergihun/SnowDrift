@@ -10,13 +10,16 @@ can still open on machines without the neaSNOM SDK.
 
 import sys
 import math
+import threading
+import functools
 from pathlib import Path
 from dataclasses import dataclass, replace
+from time import monotonic
 
 import numpy as np
 from PySide6.QtCore import QLocale, QObject, QPoint, QPointF, QThread, QRectF, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import (
-    QAction, QBrush, QColor, QIcon, QImage, QKeySequence, QShortcut, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRegion,
+    QAction, QBrush, QColor, QIcon, QImage, QKeySequence, QShortcut, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QRegion,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -28,6 +31,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QGridLayout,
@@ -48,11 +52,45 @@ from PySide6.QtWidgets import (
     QStyle,
     QTabWidget,
     QToolButton,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from scan_control import CustomWhiteLightScan, neaSNOM
+from scan_control import (
+    MIRROR_POSITION_MAX,
+    MIRROR_POSITION_MIN,
+    TIP_APPROACHING,
+    TIP_IN_CONTACT,
+    TIP_RETRACTED,
+    CustomWhiteLightScan,
+    ScanProgressMonitor,
+    TipStateMonitor,
+    interferometer_range,
+    neaSNOM,
+    read_tip_state,
+)
+from rapid_scan_sequence import (
+    POINT,
+    DriftCorrectedRapidScan,
+    MicroscopeRapidScanner,
+    RapidPoint,
+    SimulatedRapidScanner,
+    average_spectra,
+    fourier_scan,
+)
+from step_scan_sequence import (
+    DRIFT_CHANNEL,
+    DriftCorrectedStepScan,
+    MicroscopeStepScanner,
+    SimulatedStepScanner,
+    StepScanStopped,
+    estimated_duration,
+    spectral_bandwidth,
+    spectral_resolution,
+    step_scan_positions,
+)
 from step_scan_style import STYLE_ACCENTS, THEMES, material_style
 
 try:
@@ -66,11 +104,21 @@ except ImportError:
     BackgroundPolyFit = None
     LineLevel = None
 
+try:
+    from pySNOM.spectra import DataTypes, NormalizeSpectrum
+except ImportError:
+    DataTypes = None
+    NormalizeSpectrum = None
+
+try:
+    from pySNOM.spectra import RotatePhase
+except ImportError:
+    RotatePhase = None
+
 
 HOST = "nea-server"
 FINGERPRINT = "af3b0d0f-cdbb-4555-9bdb-6fe200b64b51"
 PATH_TO_DLL = ""
-CONTACT_TA_PERCENTAGE = 0.8
 INPUT_WIDTH = 92
 PAIR_INPUT_WIDTH = 84
 LEFT_PANEL_WIDTH = 520
@@ -80,6 +128,152 @@ PAINT_GRID_SPACING_UM = 0.05
 # Columns of nano-FTIR data that are axes or indices, not signal channels.
 SPECTRUM_AXIS_COLUMNS = {"Wavenumber", "Row", "Column", "Omega", "Run", "Depth", "M"}
 DEFAULT_SPECTRUM_CHANNEL = "O2A"
+# Ring around points selected in the point list that have no spectrum plotted.
+HIGHLIGHT_RING_COLOR = "#facc15"
+# Default image colormap per kind of channel: names ending in A are
+# amplitudes, names ending in P are phases (e.g. O2A, R-M1P); others, like Z.
+DEFAULT_CHANNEL_COLORMAPS = {"amplitude": "blackbody", "phase": "seismic", "other": "gray"}
+# Colours of point spectra plotted from the point list (a single measured
+# spectrum uses the accent colour). They must read on the list's selection.
+# "Distinct colors" in the spectrum colour tool; a colormap can be chosen instead.
+SPECTRUM_DISTINCT_COLORS = "Distinct colors"
+# Measurement state of a point in the point list, shown as an icon on its row.
+POINT_PENDING, POINT_MEASURING, POINT_MEASURED = "pending", "measuring", "measured"
+POINT_STATUS_TOOLTIPS = {
+    POINT_PENDING: "Not measured",
+    POINT_MEASURING: "Measuring",
+    POINT_MEASURED: "Measured",
+}
+# Point names: a prefix (P<list number>, <linescan>_P<place on the line> or
+# <areascan>_P<row><column>) and the user's text joined by this separator.
+POINT_NAME_SEPARATOR = "_"
+# Overlays whose points are listed as a group, with the key of the group's
+# name in the overlay and the default name.
+SCAN_GROUPS = {
+    "line": ("linescan_name", "Linescan"),
+    "rectangle": ("areascan_name", "Areascan"),
+    "ellipse": ("areascan_name", "Areascan"),
+}
+
+
+def point_display_name(prefix, text):
+    """`prefix`, followed by the user's text when there is one: P3_Gold edge."""
+    return f"{prefix}{POINT_NAME_SEPARATOR}{text}" if text else prefix
+
+
+# Check badge drawn beside measured points on the image (screen pixels).
+MEASURED_CHECK_RADIUS = 6.0
+MEASURED_CHECK_OFFSET = 8.0
+POINT_STATUS_COLORS = {
+    POINT_PENDING: "#94a3b8",
+    POINT_MEASURING: "#3b82f6",
+    POINT_MEASURED: "#22c55e",
+}
+# Time of one simulated point spectrum of the rapid scan.
+SIMULATED_RAPID_POINT_MS = 1000
+# Time of one simulated image of the step-scan sequence.
+SIMULATED_STEP_SCAN_MS = 1000
+STEP_SCAN_TAB = "Step Scan"
+# Tabs on which Measure Single and Start Sequence are available.
+ACQUISITION_TABS = ("Rapid Scan", STEP_SCAN_TAB)
+ACQUISITION_TAB_TOOLTIP = "Available on the Rapid Scan and Step Scan tabs"
+# Measurements do not approach the sample: they start only in contact.
+TIP_OUT_OF_CONTACT_MESSAGE = (
+    "The tip is out of contact with the sample.\n\n"
+    "Approach the sample before starting the measurement."
+)
+TIP_APPROACHING_MESSAGE = (
+    "The tip is still approaching the sample.\n\n"
+    "Wait until it is in contact before starting the measurement."
+)
+# Measure Single on the Step Scan tab: a scan of the drift reference area.
+DRIFT_REFERENCE_SINGLE_LABEL = "Measure Single (drift reference)"
+# Tip state field in the status bar: text and the colour of its dot.
+TIP_STATE_DISPLAY = {
+    TIP_APPROACHING: ("Approaching\u2026", "#f59e0b"),
+    TIP_IN_CONTACT: ("In contact", "#22c55e"),
+    TIP_RETRACTED: ("Retracted", "#94a3b8"),
+}
+# Time the offline Measure Single and Overview Map take, to show progress.
+SIMULATED_SINGLE_MS = 3000
+SIMULATED_OVERVIEW_MS = 5000
+# How often simulated progress is redrawn.
+SIMULATED_PROGRESS_TICK_MS = 100
+
+
+def pixel_size_text(area_um, pixels):
+    """One pixel of `area_um` um over `pixels` pixels: in nm below 1 um,
+    else in um; an em dash without pixels or area."""
+    if pixels <= 0 or area_um <= 0:
+        return "\u2014"
+    size_um = area_um / pixels
+    if size_um < 1.0:
+        size_nm = size_um * 1000.0
+        return f"{size_nm:.1f} nm" if size_nm >= 10 else f"{size_nm:.2f} nm"
+    return f"{size_um:.3f} \u00b5m"
+
+
+def scan_speed_text(area_x_um, pixels_x, integration_time_ms):
+    """Speed of the tip along x: the x size over the time of one line
+    (pixels x integration time per pixel), e.g. "1.52 \u00b5m/s"; an em
+    dash without size, pixels or integration time."""
+    if area_x_um <= 0 or pixels_x <= 0 or integration_time_ms <= 0:
+        return "\u2014"
+    speed = area_x_um / (pixels_x * integration_time_ms / 1000.0)
+    if speed < 1.0:
+        return f"{speed * 1000.0:.3g} nm/s"
+    return f"{speed:.3g} \u00b5m/s"
+
+
+def rapid_point_seconds(spectral_pixels, averaging, integration_time_ms):
+    """Estimated time (s) of one rapid-scan spectrum: spectral pixels x
+    averaging x integration time per pixel, without scanner overhead.
+    Rounded to the microsecond, so float fuzz does not add a second."""
+    seconds = max(0, spectral_pixels) * max(0, averaging) * max(0.0, integration_time_ms) / 1000.0
+    return round(seconds, 6)
+
+
+def _combo_milliseconds(combo):
+    """The integration time (ms) chosen in `combo`; 0 if none."""
+    try:
+        return float(combo.currentText())
+    except ValueError:
+        return 0.0
+
+
+def format_pixel_size(area_x, pixels_x, area_y, pixels_y):
+    """Pixel size along x and y: "x 14.9 nm \u00b7 y 14.9 nm"."""
+    return f"x {pixel_size_text(area_x, pixels_x)} \u00b7 y {pixel_size_text(area_y, pixels_y)}"
+
+
+def format_duration(seconds):
+    """Seconds as m:ss, or h:mm:ss from an hour on (rounded up)."""
+    total = max(0, int(math.ceil(seconds)))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
+def format_hms(seconds):
+    """Seconds as h:mm:ss (rounded up), e.g. 0:05:00."""
+    total = max(0, int(math.ceil(seconds)))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}"
+
+
+def format_progress(fraction, remaining_seconds=None):
+    """Status bar text of a running acquisition, e.g. "42 % · 3:15 left"."""
+    text = f"{min(max(fraction, 0.0), 1.0) * 100:.0f} %"
+    if remaining_seconds is not None and math.isfinite(remaining_seconds):
+        text += f" \u00b7 {format_duration(remaining_seconds)} left"
+    return text
+# Curves of the Sequence drift plot.
+DRIFT_CURVE_COLORS = {"x": "#f97316", "y": "#38bdf8"}
+SPECTRUM_CURVE_COLORS = (
+    "#f97316", "#22c55e", "#e11d48", "#a855f7", "#eab308",
+    "#14b8a6", "#ec4899", "#84cc16", "#38bdf8", "#94a3b8",
+)
 
 
 class InstrumentConnectionWorker(QObject):
@@ -144,16 +338,17 @@ class SingleMeasurementWorker(QObject):
     measured = Signal(object, float)
     failed = Signal(str)
     finished = Signal()
+    # Scan progress: fraction 0..1 and remaining seconds (None if unknown).
+    progress = Signal(float, object)
 
     def __init__(
-        self, handler, context, approach_sample, parameters, *, overview=False, reference=False,
+        self, handler, context, parameters, *, overview=False, reference=False,
         fourier_parameters=None,
     ):
         super().__init__()
         self.fourier_parameters = fourier_parameters
         self.handler = handler
         self.context = context
-        self.approach_sample = approach_sample
         self.parameters = parameters
         self.overview = overview
         self.reference = reference
@@ -207,12 +402,10 @@ class SingleMeasurementWorker(QObject):
                 )
 
             start = time()
-            if self.approach_sample is not None:
-                self.approach_sample(CONTACT_TA_PERCENTAGE)
-
             with measurement as white_light:
                 white_light.scan()
-                white_light.wait_for_scan()
+                with ScanProgressMonitor(white_light, self.context, self.progress.emit):
+                    white_light.wait_for_scan()
                 if custom_scan and not white_light.is_completed:
                     name = "Reference" if self.reference else "Overview Map"
                     raise RuntimeError(f"{name} scan did not complete.")
@@ -231,43 +424,159 @@ class SingleMeasurementWorker(QObject):
     def _run_fourier_scan(self):
         from time import time
 
-        import Nea.Client.SharedDefinitions as nea
-
-        rapid = self.fourier_parameters
-        default_parameters = self.context.Logic.DefaultScanParameters.Spawn()
-        scan_module = getattr(self.handler, "scan", None)
-        if scan_module is None:
-            from nea_tools.logic import scan as scan_module
-
-        measurement = scan_module.Fourier(
-            Name="Single_Fourier",
-            PhysicalOffsetX=self.parameters.scanner_position_x,
-            PhysicalOffsetY=self.parameters.scanner_position_y,
-            PhysicalSizeX=0,
-            PhysicalSizeY=0,
-            TargetResolutionWidth=1,
-            TargetResolutionHeight=1,
-            Angle=self.parameters.rotation,
-            TargetMillisecondsPerPixel=rapid["integration_time"],
-            LaserSourceTargetWavelength=default_parameters.LaserSourceTargetWavelength,
-            PhysicalRangeM=nea.Range.FromOffsetAndLength(
-                rapid["interferometer_center"], rapid["interferometer_distance"]
-            ),
-            ResolutionDepth=rapid["spectral_pixels"],
-            DepthRuns=rapid["averaging"],
-        )
-
         start = time()
-        if self.approach_sample is not None:
-            self.approach_sample(CONTACT_TA_PERCENTAGE)
-        with measurement as fourier:
-            fourier.scan()
-            fourier.wait_for_scan()
-            data = fourier.data
-            spectra = getattr(fourier, "spectra", None)
-        if not data:
-            raise RuntimeError("Scan finished, but no data was returned.")
-        self.measured.emit({"interferograms": data, "spectra": spectra}, time() - start)
+        result = fourier_scan(
+            self.handler, self.context, "Single_Fourier",
+            self.parameters.scanner_position_x, self.parameters.scanner_position_y,
+            self.fourier_parameters, rotation=self.parameters.rotation,
+            progress=self.progress.emit,
+        )
+        self.measured.emit(result, time() - start)
+
+
+class NoReferenceAreaError(ValueError):
+    """The step scan needs a drift reference area, and none is selected."""
+
+
+NO_REFERENCE_AREA_MESSAGE = (
+    "Select a drift reference area first. The step scan measures its images "
+    "with the reference area's settings: draw it with the Reference area tool "
+    "under Drift reference in the Overview Map tab."
+)
+
+
+class SequenceWorker(QObject):
+    """Runs a measurement sequence in a worker thread (base of the step-scan
+    and rapid-scan workers).
+
+    After the purge delay the sequence's measurements run. The tip is neither
+    approached nor departed: the sequence measures in the current tip state.
+    Exactly one of completed, stopped or failed is emitted, then finished.
+    Subclasses set `sequence` and `scanners` (with cancel()) and give the
+    overall progress in _fraction.
+    """
+
+    step_started = Signal(object)
+    step_measured = Signal(object, object)
+    # Progress of the whole sequence: fraction 0..1, remaining seconds or None.
+    progress = Signal(float, object)
+    # Remaining purge delay in seconds.
+    purging = Signal(float)
+    completed = Signal(object, float)
+    stopped = Signal(object)
+    failed = Signal(str)
+    finished = Signal()
+
+    def __init__(self, sequence, scanners, *, purge_seconds=0.0):
+        super().__init__()
+        self.sequence = sequence
+        self.scanners = [scanner for scanner in scanners if scanner is not None]
+        for scanner in self.scanners:
+            scanner.progress = self._scan_progress
+        self.purge_seconds = max(0.0, float(purge_seconds))
+        self._stop = threading.Event()
+        self._started = None
+
+    def request_stop(self):
+        """Stop after cancelling the running scan. Called from the GUI thread."""
+        self._stop.set()
+        for scanner in self.scanners:
+            scanner.cancel()
+
+    def stop_requested(self):
+        return self._stop.is_set()
+
+    def _run_sequence(self):
+        self.sequence.run(self._stop, self._step_started, self._step_measured)
+
+    @Slot()
+    def run(self):
+        outcome = None
+        try:
+            deadline = monotonic() + self.purge_seconds
+            while (remaining := deadline - monotonic()) > 0:
+                self.purging.emit(remaining)
+                if self._stop.wait(min(1.0, remaining)):
+                    raise StepScanStopped()
+            if self._stop.is_set():
+                raise StepScanStopped()
+            self._started = monotonic()
+            self._run_sequence()
+            outcome = ("completed", monotonic() - self._started)
+        except StepScanStopped:
+            outcome = ("stopped",)
+        except Exception as error:
+            outcome = ("stopped",) if self._stop.is_set() else ("failed", str(error))
+        finally:
+            if outcome is None:
+                outcome = ("failed", "The sequence was interrupted.")
+            if outcome[0] == "completed":
+                self.completed.emit(self.sequence, outcome[1])
+            elif outcome[0] == "stopped":
+                self.stopped.emit(self.sequence)
+            else:
+                self.failed.emit(outcome[1])
+            self.finished.emit()
+
+    def _step_started(self, step):
+        self.step_started.emit(step)
+        self._scan_progress(0.0, None)
+
+    def _step_measured(self, step, data):
+        self.step_measured.emit(step, data)
+        self._scan_progress(0.0)
+
+    def _fraction(self, fraction):
+        """Overall progress 0..1 with the running scan `fraction` done."""
+        raise NotImplementedError
+
+    def _scan_progress(self, fraction, _remaining=None):
+        if self._started is None:
+            return
+        done = self._fraction(fraction)
+        elapsed = monotonic() - self._started
+        remaining = elapsed * (1.0 - done) / done if done > 0 else None
+        self.progress.emit(done, remaining)
+
+
+class StepScanSequenceWorker(SequenceWorker):
+    """Runs a drift-corrected step-scan sequence in a worker thread."""
+
+    def __init__(self, parameters, positions, scanner, *, purge_seconds=0.0):
+        super().__init__(
+            DriftCorrectedStepScan(parameters, positions, scanner), [scanner],
+            purge_seconds=purge_seconds,
+        )
+        self.scanner = scanner
+
+    def _fraction(self, fraction):
+        sequence = self.sequence
+        return (sequence.measured + min(max(float(fraction), 0.0), 1.0)) / sequence.total
+
+
+class RapidScanSequenceWorker(SequenceWorker):
+    """Runs a (drift-corrected) rapid scan in a worker thread. Points whose
+    keys are passed to skip_points() before their turn are left out."""
+
+    def __init__(self, sequence, point_scanner, reference_scanner=None):
+        super().__init__(sequence, [point_scanner, reference_scanner])
+        self._skipped = set()
+        self._skipped_lock = threading.Lock()
+
+    def skip_points(self, keys):
+        """Leave out these points (e.g. deleted). Called from the GUI thread."""
+        with self._skipped_lock:
+            self._skipped.update(keys)
+
+    def _skip(self, point):
+        with self._skipped_lock:
+            return point.key in self._skipped
+
+    def _run_sequence(self):
+        self.sequence.run(self._stop, self._step_started, self._step_measured, skip=self._skip)
+
+    def _fraction(self, fraction):
+        return self.sequence.fraction(fraction)
 
 
 @dataclass
@@ -305,18 +614,35 @@ class StepScanParameters(WhiteLightScanParameters):
     purge_delay: int = 1
     ifg_start_pos: float = 800.0
     ifg_end_pos: float = 0.0
-    num_scans: int = 800
-    restart_ifg_start_pos: float = 400.0
+    num_scans: int = 801
+    restart_ifg_start_pos: float = 800.0
     restart_ifg_end_pos: float = 0.0
 
 
 SIMULATED_OVERVIEW_FILE = Path(__file__).resolve().parent / "test_image.gwy"
+SIMULATED_SEQUENCE_FOLDER = Path(__file__).resolve().parent / "test_spectrumdata"
+SIMULATED_SEQUENCE_OVERVIEW_FILE = (
+    SIMULATED_SEQUENCE_FOLDER
+    / "2025-02-01 204401 WL TiO2-Ta2O5-850-air"
+    / "2025-02-01 204401 WL TiO2-Ta2O5-850-air.gwy"
+)
 SIMULATED_SPECTRUM_FILE = (
     Path(__file__).resolve().parent
     / "test_spectrumdata"
     / "2025-02-01 210211 NF S TiO2-Ta2O5-850-air-s1-dark"
     / "2025-02-01 210211 NF S NORM TiO2-Ta2O5-850-air-s1-dark Spectra.txt"
 )
+# Reference spectrum added to the reference list by the simulated sequence.
+SIMULATED_REFERENCE_FILE = (
+    Path(__file__).resolve().parent / "2025-02-01 214307 NF S TiO2-Ta2O5-SiRef Spectra.txt"
+)
+# Largest pixel area of a scan, per axis.
+MAX_PIXELS = 10000
+# Height (px) of the Rapid Scan measurement points list, which the user can
+# drag between the minimum and maximum.
+RAPID_POINTS_DEFAULT_HEIGHT = 230
+RAPID_POINTS_MIN_HEIGHT = 80
+RAPID_POINTS_MAX_HEIGHT = 1200
 DEFAULT_VIEW_SIZE_UM = 5.0
 MIN_VIEW_SIZE_UM = 0.05
 MAX_VIEW_SIZE_UM = 100.0
@@ -342,7 +668,9 @@ class ImagePreview(QWidget):
     reference_area_deleted = Signal()
     overlay_drawn = Signal()
     points_changed = Signal(object)
+    point_statuses_changed = Signal(list)
     color_range_changed = Signal(float, float)
+    colormap_applied = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -354,7 +682,10 @@ class ImagePreview(QWidget):
         self.image_range = None
         self.image_data = None
         self.data_range = None
-        self.colormap_name = "gray"
+        self.colormap_name = DEFAULT_CHANNEL_COLORMAPS["other"]
+        # Colormap per kind of channel; a colormap chosen by the user replaces
+        # the default for the kind of channel on display.
+        self.channel_colormaps = dict(DEFAULT_CHANNEL_COLORMAPS)
         self.manual_range = None
         self._lut = None
         self.theme_background = QColor("#1e1e1e")
@@ -370,9 +701,18 @@ class ImagePreview(QWidget):
         self.overlays = []
         self._reported_points = []
         self.highlighted_points = []
-        self._next_point_number = 1
-        self._defer_default_names = False
+        self.highlight_colors = {}
+        self._next_linescan_number = 1
+        self._next_areascan_number = 1
+        # List order of the point units (see point_units); empty = drawing order.
+        self._unit_order = []
+        self._next_overlay_uid = 0
         self.reference_overlay = None
+        # The latest drift reference scan, drawn in the reference rectangle.
+        self.reference_image = None
+        self.reference_image_channel = ""
+        self._reference_image_bounds = None
+        self._luts = {}
         self.selected_overlay = None
         self.drag_mode = None
         self.drag_anchor = None
@@ -398,8 +738,11 @@ class ImagePreview(QWidget):
         self.parameters = parameters
         self.update()
 
-    def set_image_parameters(self, parameters):
+    def set_image_parameters(self, parameters, reset_view=True):
         self.image_parameters = parameters
+        if not reset_view:
+            self.update()
+            return
         self.default_view_center = QPointF(
             parameters.scanner_position_x, parameters.scanner_position_y
         )
@@ -431,14 +774,94 @@ class ImagePreview(QWidget):
         self.image_data = array
         self.image_channel = channel
         self.data_range = (float(finite.min()), float(finite.max()))
+        colormap = self.channel_colormaps[self.channel_kind(channel)]
+        if colormap != self.colormap_name or self._lut is None:
+            self._load_colormap(colormap)
         self._rebuild_image()
 
-    def set_colormap(self, name):
-        from cmap import Colormap
+    @staticmethod
+    def channel_kind(channel):
+        """'amplitude' for channels ending in A, 'phase' for P, else 'other'."""
+        if channel.endswith("A"):
+            return "amplitude"
+        if channel.endswith("P"):
+            return "phase"
+        return "other"
 
-        samples = np.asarray(Colormap(name)(np.linspace(0.0, 1.0, 256)), dtype=float)
-        self._lut = (samples[:, :3] * 255).astype(np.uint8)
+    def _load_colormap(self, name):
+        self._lut = self._colormap_lut(name)
         self.colormap_name = name
+        self.colormap_applied.emit(name)
+
+    def _colormap_lut(self, name):
+        lut = self._luts.get(name)
+        if lut is None:
+            from cmap import Colormap
+
+            samples = np.asarray(Colormap(name)(np.linspace(0.0, 1.0, 256)), dtype=float)
+            lut = self._luts[name] = (samples[:, :3] * 255).astype(np.uint8)
+        return lut
+
+    def set_reference_image(self, data, channel, parameters):
+        """Show a drift reference scan over the image, in the area that
+        `parameters` (scanner position, scan area) give: the reference
+        rectangle. It uses the colormap of its kind of channel and its own
+        data range. It is hidden once the reference rectangle is moved,
+        resized or deleted, as the scan no longer shows that area."""
+        array = np.squeeze(np.asarray(data, dtype=float))
+        if array.ndim != 2:
+            raise ValueError(f"Expected 2D image data, got shape {array.shape}.")
+        finite = array[np.isfinite(array)]
+        if finite.size == 0:
+            raise ValueError("Image data contains no finite values.")
+        low, high = float(finite.min()), float(finite.max())
+        if high <= low:
+            index = np.zeros(array.shape, dtype=np.intp)
+        else:
+            scaled = (np.nan_to_num(array, nan=low) - low) / (high - low)
+            index = np.clip(scaled * 255.0, 0, 255).astype(np.intp)
+        lut = self._colormap_lut(self.channel_colormaps[self.channel_kind(channel)])
+        # Row 0 at the bottom, as the main image.
+        rgb = np.ascontiguousarray(lut[index[::-1]])
+        height, width, _ = rgb.shape
+        self.reference_image = QImage(rgb.data, width, height, width * 3, QImage.Format_RGB888).copy()
+        self.reference_image_channel = channel
+        half_x, half_y = parameters.scan_area_x / 2.0, parameters.scan_area_y / 2.0
+        x, y = parameters.scanner_position_x, parameters.scanner_position_y
+        self._reference_image_bounds = (QPointF(x - half_x, y - half_y), QPointF(x + half_x, y + half_y))
+        self.update()
+
+    def clear_reference_image(self):
+        if self.reference_image is not None:
+            self.reference_image = None
+            self.reference_image_channel = ""
+            self._reference_image_bounds = None
+            self.update()
+
+    def reference_image_rect(self):
+        """Screen rectangle the reference scan is drawn in, or None when there
+        is none or the reference rectangle no longer shows the scanned area."""
+        if self.reference_image is None:
+            return None
+        low, high = self._reference_image_bounds
+        if self.reference_overlay is not None:
+            corners = self.reference_overlay["points"]
+            if len(corners) < 2:
+                return None
+            left, right = sorted((corners[0].x(), corners[1].x()))
+            bottom, top = sorted((corners[0].y(), corners[1].y()))
+            tolerance = 1e-6 * max(1.0, high.x() - low.x(), high.y() - low.y())
+            if max(
+                abs(left - low.x()), abs(right - high.x()), abs(bottom - low.y()), abs(top - high.y())
+            ) > tolerance:
+                return None
+        return QRectF(self._phys_to_screen(low), self._phys_to_screen(high)).normalized()
+
+    def set_colormap(self, name):
+        """Apply a colormap chosen by the user; it is kept for this kind of channel."""
+        self._load_colormap(name)
+        if self.image_channel:
+            self.channel_colormaps[self.channel_kind(self.image_channel)] = name
         self._rebuild_image()
 
     def set_color_range(self, low, high):
@@ -453,8 +876,7 @@ class ImagePreview(QWidget):
 
     def _rebuild_image(self):
         if self._lut is None:
-            self.set_colormap(self.colormap_name)
-            return
+            self._load_colormap(self.colormap_name)
         if self.image_data is None:
             self.update()
             return
@@ -465,7 +887,10 @@ class ImagePreview(QWidget):
         else:
             scaled = (np.nan_to_num(self.image_data, nan=low) - low) / (high - low)
             index = np.clip(scaled * 255.0, 0, 255).astype(np.intp)
-        rgb = np.ascontiguousarray(self._lut[index])
+        # Flip vertically for display only: data row 0 is drawn at the bottom
+        # (low y) of the scan area. The data and physical coordinates of the
+        # axes, overlays and points are unchanged.
+        rgb = np.ascontiguousarray(self._lut[index[::-1]])
         height, width, _ = rgb.shape
         self.image = QImage(rgb.data, width, height, width * 3, QImage.Format_RGB888).copy()
         self.color_range_changed.emit(low, high)
@@ -644,9 +1069,16 @@ class ImagePreview(QWidget):
             ]
             return points
 
+        return self._area_grid(overlay)[0]
+
+    def _area_grid(self, overlay):
+        """(points, (row, column) of each point, rows, columns) of a rectangle
+        or ellipse grid. Rows run from the corner the area was drawn from;
+        an ellipse leaves out the cells outside it."""
         anchor, moving = overlay["points"]
         left, right, bottom, top = self._normalized_rect(overlay)
         points = []
+        cells = []
         x_values = self._axis_values(
             anchor.x(),
             moving.x(),
@@ -657,9 +1089,9 @@ class ImagePreview(QWidget):
             moving.y(),
             overlay.get("spacing_y", max(abs(moving.y() - anchor.y()) / 3.0, MIN_OVERLAY_SPACING_UM)),
         )
-        for y in y_values:
-            for x in x_values:
-                if kind == "ellipse":
+        for row, y in enumerate(y_values):
+            for column, x in enumerate(x_values):
+                if overlay["type"] == "ellipse":
                     rx = max((right - left) / 2.0, 1e-9)
                     ry = max((top - bottom) / 2.0, 1e-9)
                     cx = (left + right) / 2.0
@@ -667,7 +1099,8 @@ class ImagePreview(QWidget):
                     if ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 > 1.0:
                         continue
                 points.append(QPointF(x, y))
-        return points
+                cells.append((row, column))
+        return points, cells, len(y_values), len(x_values)
 
     def _hit_test(self, screen_point, reference_only=False):
         for index in range(len(self.overlays) - 1, -1, -1):
@@ -740,69 +1173,285 @@ class ImagePreview(QWidget):
         overlay.pop("excluded", None)
 
     def _assign_default_names(self):
-        """Give every unnamed point the next default name: P1, P2, ...
+        """Give every new line or area its group name: Linescan 1, Linescan 2,
+        ... and Areascan 1, Areascan 2, ...
 
-        The counter only grows, so a name is never reused while points exist;
-        it starts again from P1 once no points are left. Naming waits while an
-        overlay is being dragged or re-spaced, so intermediate grids do not use
-        up numbers.
+        Each counter only grows, so a name is never reused while such
+        overlays exist; it starts again from 1 once none is left. Naming waits
+        while an overlay is being dragged. Point names need no defaults: they
+        start with P<list number> or are made from the group's name (see
+        overlay_point_records). Names typed for points beyond a shrunk grid
+        are dropped.
         """
-        if self.drag_mode is not None or self._defer_default_names:
+        if self.drag_mode is not None:
             return
-        has_points = False
+        counters = {"Linescan": "_next_linescan_number", "Areascan": "_next_areascan_number"}
+        present = set()
         for overlay in self.overlays:
-            count = len(self._generated_points(overlay))
+            group = SCAN_GROUPS.get(overlay["type"])
+            if group is not None:
+                key, default = group
+                present.add(default)
+                if key not in overlay:
+                    counter = counters[default]
+                    overlay[key] = f"{default} {getattr(self, counter)}"
+                    setattr(self, counter, getattr(self, counter) + 1)
+                overlay.pop("names", None)
+                continue
             names = overlay.get("names")
             if names:
+                count = len(self._generated_points(overlay))
                 for index in [index for index in names if index >= count]:
                     del names[index]
+        for default, counter in counters.items():
+            if default not in present:
+                setattr(self, counter, 1)
+
+    def _overlay_uid(self, overlay):
+        """A stable id for an overlay (Python ids can be reused once it is gone)."""
+        if "uid" not in overlay:
+            self._next_overlay_uid += 1
+            overlay["uid"] = self._next_overlay_uid
+        return overlay["uid"]
+
+    def _natural_units(self):
+        """List units in drawing order: (key, overlay, generated indices). A
+        line or area is one unit (its linescan or areascan); every other point
+        is a unit of its own."""
+        units = []
+        for overlay in self.overlays:
             excluded = overlay.get("excluded", ())
-            for index in range(count):
-                if index in excluded:
-                    continue
-                has_points = True
-                if names is None or index not in names:
-                    names = overlay.setdefault("names", {})
-                    names[index] = f"P{self._next_point_number}"
-                    self._next_point_number += 1
-        if not has_points:
-            self._next_point_number = 1
+            listed = [
+                index for index in range(len(self._generated_points(overlay))) if index not in excluded
+            ]
+            if not listed:
+                continue
+            uid = self._overlay_uid(overlay)
+            if overlay["type"] in SCAN_GROUPS:
+                units.append((("group", uid), overlay, listed))
+            else:
+                units.extend((("point", uid, index), overlay, [index]) for index in listed)
+        return units
+
+    def point_units(self):
+        """List units in list order: (key, overlay, generated indices).
+
+        The order is the drawing order until rows are moved (reorder_points).
+        Moved units keep their place; a new unit is placed after the unit
+        drawn before it, so a new overlay goes to the end and a grown grid
+        keeps its new points beside the old ones.
+        """
+        natural = self._natural_units()
+        by_key = {unit[0]: unit for unit in natural}
+        order = [key for key in self._unit_order if key in by_key]
+        placed = set(order)
+        previous = None
+        for key, _, _ in natural:
+            if key not in placed:
+                position = order.index(previous) + 1 if previous is not None else 0
+                order.insert(position, key)
+                placed.add(key)
+            previous = key
+        self._unit_order = order
+        return [by_key[key] for key in order]
+
+    def reorder_points(self, permutation):
+        """Put the list units (see point_units) in the order `permutation`
+        gives as positions in the current order. Numbering follows the list."""
+        units = self.point_units()
+        if sorted(permutation) != list(range(len(units))):
+            return
+        self._unit_order = [units[position][0] for position in permutation]
+        self.highlighted_points = []
+        self.highlight_colors = {}
+        self.update()
+        self._notify_points()
 
     def _point_sources(self):
         """(overlay, generated index) for every listed point, in list order."""
-        sources = []
-        for overlay in self.overlays:
-            excluded = overlay.get("excluded", ())
-            for index in range(len(self._generated_points(overlay))):
-                if index not in excluded:
-                    sources.append((overlay, index))
-        return sources
+        return [(overlay, index) for _, overlay, indices in self.point_units() for index in indices]
 
     def overlay_points(self):
+        """(x, y) of every listed point, in list order."""
+        generated = {}
         points = []
-        for overlay in self.overlays:
-            points.extend((point.x(), point.y()) for point in self._active_points(overlay))
+        for overlay, index in self._point_sources():
+            if id(overlay) not in generated:
+                generated[id(overlay)] = self._generated_points(overlay)
+            point = generated[id(overlay)][index]
+            points.append((point.x(), point.y()))
         return points
 
+    @staticmethod
+    def scan_name(overlay):
+        """Name of the linescan or areascan an overlay casts ("" for others)."""
+        group = SCAN_GROUPS.get(overlay["type"])
+        return overlay.get(group[0], "") if group else ""
+
+    @staticmethod
+    def linescan_point_name(overlay, index):
+        """Name of point `index` of a line: the linescan name followed by the
+        point's place on the line, e.g. "Gold edge_P3". Places count along
+        the line's grid, so deleting a point does not rename the others."""
+        name = overlay.get("linescan_name", "")
+        return point_display_name(name, f"P{index + 1}") if name else f"P{index + 1}"
+
+    def areascan_point_name(self, overlay, index):
+        """Name of point `index` of a rectangle or ellipse: the areascan name
+        followed by the point's row and column, counted from 0: the point in
+        the first row and second column of "Areascan 1" is "Areascan 1_P01".
+        Rows and columns get as many digits as the larger of them needs."""
+        return self._group_point_namer(overlay)(index)
+
+    def _group_point_namer(self, overlay):
+        """A function giving the name of point `index` of a line or area
+        (the area's grid is worked out once, not for every point)."""
+        if overlay["type"] == "line":
+            return lambda index: self.linescan_point_name(overlay, index)
+        _, cells, rows, columns = self._area_grid(overlay)
+        width = len(str(max(rows, columns) - 1))
+        name = overlay.get("areascan_name", "")
+
+        def namer(index):
+            row, column = cells[index]
+            place = f"P{row:0{width}d}{column:0{width}d}"
+            return point_display_name(name, place) if name else place
+        return namer
+
+    def point_name_texts(self):
+        """The user's part of each listed point's name, in list order: the
+        text after P<number> for a point, None for a linescan or areascan
+        point (whose name is made from its group's)."""
+        return [
+            None if overlay["type"] in SCAN_GROUPS else overlay.get("names", {}).get(index, "")
+            for overlay, index in self._point_sources()
+        ]
+
     def overlay_point_records(self):
-        """(x, y, name) for every listed point, in the order of overlay_points()."""
+        """(x, y, name) for every listed point, in the order of overlay_points().
+
+        A point is named P<its number in the list>, followed by the text typed
+        for it (P3_Gold edge), so its name follows the list when points are
+        reordered or deleted. A linescan point is <linescan>_P<place>, an
+        areascan point <areascan>_P<row><column>."""
         records = []
-        for overlay in self.overlays:
-            excluded = overlay.get("excluded", ())
-            names = overlay.get("names", {})
-            for index, point in enumerate(self._generated_points(overlay)):
-                if index not in excluded:
-                    records.append((point.x(), point.y(), names.get(index, "")))
+        namers = {}
+        sources = self._point_sources()
+        for position, ((x, y), (overlay, index)) in enumerate(zip(self.overlay_points(), sources)):
+            if overlay["type"] in SCAN_GROUPS:
+                if id(overlay) not in namers:
+                    namers[id(overlay)] = self._group_point_namer(overlay)
+                name = namers[id(overlay)](index)
+            else:
+                name = point_display_name(f"P{position + 1}", overlay.get("names", {}).get(index, ""))
+            records.append((x, y, name))
         return records
 
+    def point_name(self, overlay, index):
+        """Full name of a listed point, as in overlay_point_records ("" if not listed)."""
+        for position, source in enumerate(self._point_sources()):
+            if source[0] is overlay and source[1] == index:
+                return self.overlay_point_records()[position][2]
+        return ""
+
+    def point_groups(self):
+        """Scan group of each listed point, in list order: None for single
+        points, else a dict with the group's `kind` ("line" or "area"), `key`
+        (stable while the overlay exists), `number` (1, 2, ... per kind, in
+        list order), `name` and listed point `count`; a linescan adds its
+        `length` (um) and `angle` (degrees, counter-clockwise from +x), an
+        areascan its `rows`, `columns`, `width` and `height` (um)."""
+        groups = []
+        numbers = {"line": 0, "area": 0}
+        for _, overlay, indices in self.point_units():
+            group = None
+            if overlay["type"] in SCAN_GROUPS:
+                kind = "line" if overlay["type"] == "line" else "area"
+                numbers[kind] += 1
+                group = {
+                    "kind": kind,
+                    "key": id(overlay),
+                    "number": numbers[kind],
+                    "name": self.scan_name(overlay),
+                    "count": len(indices),
+                }
+                if kind == "line":
+                    start, end = overlay["points"]
+                    group["length"] = self._line_length(overlay)
+                    group["angle"] = math.degrees(math.atan2(end.y() - start.y(), end.x() - start.x()))
+                else:
+                    _, _, rows, columns = self._area_grid(overlay)
+                    width, height = self._area_size(overlay)
+                    group.update(rows=rows, columns=columns, width=width, height=height)
+            groups.extend([group] * len(indices))
+        return groups
+
+    def point_spectra(self):
+        """Spectrum channels recorded at each listed point (None if none), in list order."""
+        return [overlay.get("spectra", {}).get(index) for overlay, index in self._point_sources()]
+
+    @staticmethod
+    def _point_status(overlay, index):
+        status = overlay.get("status", {}).get(index)
+        if status is not None:
+            return status
+        return POINT_MEASURED if overlay.get("spectra", {}).get(index) is not None else POINT_PENDING
+
+    @classmethod
+    def overlay_locked(cls, overlay):
+        """True once any point of the overlay is being measured or has been
+        measured: its geometry, and so the measured positions, stay fixed."""
+        indices = set(overlay.get("status", {})) | set(overlay.get("spectra", {}))
+        return any(cls._point_status(overlay, index) != POINT_PENDING for index in indices)
+
+    def point_statuses(self):
+        """Measurement state of each listed point, in list order. A point
+        without an explicit state is measured when it has a spectrum."""
+        return [self._point_status(overlay, index) for overlay, index in self._point_sources()]
+
+    def point_sources(self):
+        """(overlay, index) of every listed point; stays valid while points
+        before it are deleted, unlike positions in the list."""
+        return self._point_sources()
+
+    def set_point_state(self, overlay, index, status, spectrum=None):
+        """Set a point's measurement state and, if given, its spectrum.
+        Points no longer on the image are ignored."""
+        if not any(overlay is known for known in self.overlays):
+            return False
+        overlay.setdefault("status", {})[index] = status
+        if spectrum is not None:
+            overlay.setdefault("spectra", {})[index] = spectrum
+        if self.selected_overlay is not None and self.overlays[self.selected_overlay] is overlay:
+            # A point that starts measuring mid-drag stays where it is measured.
+            if self.drag_mode is not None and self.drag_original is not None:
+                overlay["points"] = list(self.drag_original)
+            self.drag_mode = None
+        self.update()
+        self.point_statuses_changed.emit(self.point_statuses())
+        return True
+
+    def set_scan_name(self, key, name):
+        """Name the linescan or areascan whose point_groups key is `key`."""
+        for overlay in self.overlays:
+            if id(overlay) == key and overlay["type"] in SCAN_GROUPS:
+                # An empty name is kept, as for points.
+                overlay[SCAN_GROUPS[overlay["type"]][0]] = name
+                self._notify_points()
+                return
+
+    set_linescan_name = set_scan_name
+
     def set_point_name(self, flat_index, name):
-        """Name a point by its position in overlay_points()."""
+        """Set the text after P<number> of a point, by its position in overlay_points()."""
         sources = self._point_sources()
         if not 0 <= flat_index < len(sources):
             return
         overlay, point_index = sources[flat_index]
-        # An empty name is kept as such, so a cleared name is not replaced by
-        # a default one.
+        if overlay["type"] in SCAN_GROUPS:
+            # Linescan and areascan points are named after their group.
+            return
+        # `name` is the text after the P<number> prefix.
         overlay.setdefault("names", {})[point_index] = name
         self._notify_points()
 
@@ -842,20 +1491,39 @@ class ImagePreview(QWidget):
             )
             self.drag_mode = None
         self.highlighted_points = []
+        self.highlight_colors = {}
         self.update()
         self._notify_points()
 
     def set_highlighted_points(self, indices):
-        """Mark points (positions in overlay_points()) chosen in the point list."""
+        """Mark points (positions in overlay_points()) chosen in the point list.
+
+        A new selection drops the ring colours; set_highlight_colors gives the
+        rings the colours of the points' spectra.
+        """
         self.highlighted_points = sorted(set(indices))
+        self.highlight_colors = {}
+        self.update()
+
+    def set_highlight_colors(self, colors):
+        """Ring colours by point position ({index: colour}); others stay the default."""
+        self.highlight_colors = dict(colors)
         self.update()
 
     def _notify_points(self):
         self._assign_default_names()
-        records = self.overlay_point_records()
+        # (x, y, name, linescan, typed text) per point; see point_groups and
+        # point_name_texts.
+        records = [
+            record + (group, text)
+            for record, group, text in zip(
+                self.overlay_point_records(), self.point_groups(), self.point_name_texts()
+            )
+        ]
         if records != self._reported_points:
             self._reported_points = records
             self.points_changed.emit(records)
+            self.point_statuses_changed.emit(self.point_statuses())
 
     def delete_selected_overlay(self):
         if self.selected_overlay is None:
@@ -864,6 +1532,7 @@ class ImagePreview(QWidget):
         if 0 <= self.selected_overlay < len(self.overlays):
             if self.overlays[self.selected_overlay] is self.reference_overlay:
                 self.reference_overlay = None
+                self.clear_reference_image()
                 reference_deleted = True
             del self.overlays[self.selected_overlay]
         self.selected_overlay = None
@@ -881,6 +1550,27 @@ class ImagePreview(QWidget):
         self.drag_mode = None
         self.drawing_overlay = None
         self.update()
+
+    def clear_points(self):
+        """Remove every point overlay (points, lines, rectangles, ellipses)
+        with their names, states and spectra. Scan regions, the drift
+        reference area among them, are kept."""
+        selected = (
+            self.overlays[self.selected_overlay]
+            if self.selected_overlay is not None and 0 <= self.selected_overlay < len(self.overlays)
+            else None
+        )
+        self.overlays = [overlay for overlay in self.overlays if overlay["type"] == "scan_region"]
+        self.selected_overlay = next(
+            (index for index, overlay in enumerate(self.overlays) if overlay is selected), None
+        )
+        if self.drawing_overlay is not None and self.drawing_overlay["type"] != "scan_region":
+            self.drawing_overlay = None
+        self.drag_mode = None
+        self.highlighted_points = []
+        self.highlight_colors = {}
+        self.update()
+        self._notify_points()
 
     def set_reference_area(self, parameters):
         if self.reference_overlay is None:
@@ -907,6 +1597,7 @@ class ImagePreview(QWidget):
                         self.selected_overlay -= 1
                     break
         self.reference_overlay = overlay
+        self.clear_reference_image()
         self.set_reference_area(parameters)
 
     def reject_reference_area(self):
@@ -972,83 +1663,133 @@ class ImagePreview(QWidget):
 
     def _show_spacing_dialog(self, overlay, global_position):
         dialog = QDialog(self)
+        dialog.setObjectName("spacingDialog")
         dialog.setLocale(QLocale.c())
-        dialog.setWindowTitle("Point spacing")
+        is_line = overlay["type"] == "line"
+        dialog.setWindowTitle("Line" if is_line else "Point spacing")
         layout = QFormLayout(dialog)
-        original_spacing = {
-            "spacing": overlay.get("spacing"),
-            "spacing_x": overlay.get("spacing_x"),
-            "spacing_y": overlay.get("spacing_y"),
-            "excluded": overlay.get("excluded"),
-            "names": overlay.get("names"),
-        }
+        layout.setContentsMargins(14, 14, 14, 12)
+        layout.setHorizontalSpacing(12)
+        layout.setVerticalSpacing(8)
+        layout.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        layout.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        # The fields edit nothing until OK: the overlay, and so the points on
+        # the image and in the point list, change only when the edit is accepted.
 
         def um_to_nm(value):
             return max(value, MIN_OVERLAY_SPACING_UM) * 1000.0
 
-        def apply_spacing():
-            spacing_keys = ("spacing",) if overlay["type"] == "line" else ("spacing_x", "spacing_y")
-            before = [overlay.get(key) for key in spacing_keys]
-            if overlay["type"] == "line":
-                overlay["spacing"] = max(dx_input.value() / 1000.0, MIN_OVERLAY_SPACING_UM)
-            else:
-                overlay["spacing_x"] = max(dx_input.value() / 1000.0, MIN_OVERLAY_SPACING_UM)
-                overlay["spacing_y"] = max(dy_input.value() / 1000.0, MIN_OVERLAY_SPACING_UM)
-            if [overlay.get(key) for key in spacing_keys] != before:
-                self._reset_excluded_points(overlay)
-            self.update()
+        def apply_edits(target):
+            """Apply the field values to `target` (the overlay or a copy)."""
+            if is_line:
+                # Length and angle move the end point; the start point stays.
+                start = target["points"][0]
+                if (length_input.value(), angle_input.value()) == shown_geometry:
+                    # Unedited (or edited back): keep the exact end point
+                    # rather than one rebuilt from the rounded field values.
+                    end = QPointF(overlay["points"][1])
+                else:
+                    angle = math.radians(angle_input.value())
+                    end = QPointF(
+                        start.x() + length_input.value() * math.cos(angle),
+                        start.y() + length_input.value() * math.sin(angle),
+                    )
+                if end != target["points"][1]:
+                    target["points"] = [QPointF(start), end]
+                    self._reset_excluded_points(target)
+            spacing = {"spacing": dx_input} if is_line else {"spacing_x": dx_input, "spacing_y": dy_input}
+            for key, spin in spacing.items():
+                value = max(spin.value() / 1000.0, MIN_OVERLAY_SPACING_UM)
+                if target.get(key) != value:
+                    target[key] = value
+                    self._reset_excluded_points(target)
+            return target
 
-        dx_input = QDoubleSpinBox(dialog)
-        dx_input.setDecimals(1)
-        dx_input.setRange(5.0, 1000000.0)
-        dx_input.setSingleStep(5.0)
-        dx_input.setSuffix(" nm")
-        dx_input.setButtonSymbols(QAbstractSpinBox.NoButtons)
-        dx_input.setKeyboardTracking(True)
+        def show_count():
+            preview = dict(overlay, points=list(overlay["points"]))
+            count = len(self._active_points(apply_edits(preview)))
+            count_label.setText(f"{count} point{'' if count == 1 else 's'}")
 
-        dy_input = QDoubleSpinBox(dialog)
-        dy_input.setDecimals(1)
-        dy_input.setRange(5.0, 1000000.0)
-        dy_input.setSingleStep(5.0)
-        dy_input.setSuffix(" nm")
-        dy_input.setButtonSymbols(QAbstractSpinBox.NoButtons)
-        dy_input.setKeyboardTracking(True)
+        def number_input(value, decimals, minimum, maximum, step, suffix, tooltip, name):
+            spin = QDoubleSpinBox()
+            # Styled like the parameter fields: with plain NoButtons the
+            # stylesheet leaves no room for the text and the number vanishes.
+            spin.setObjectName("parameterSpinBox")
+            spin.setAccessibleName(name)
+            spin.setLocale(QLocale.c())
+            spin.setDecimals(decimals)
+            spin.setRange(minimum, maximum)
+            spin.setSingleStep(step)
+            spin.setSuffix(suffix)
+            spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
+            spin.setKeyboardTracking(True)
+            spin.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            spin.setMinimumWidth(150)
+            spin.setValue(value)
+            spin.setToolTip(tooltip)
+            return spin
 
-        if overlay["type"] == "line":
-            dx_input.setValue(um_to_nm(overlay.get("spacing", MIN_OVERLAY_SPACING_UM)))
-            layout.addRow("dx", dx_input)
+        def spacing_input(value_um, tooltip, name):
+            return number_input(
+                um_to_nm(value_um), 1, 5.0, 1000000.0, 5.0, " nm", tooltip, name
+            )
+
+        count_label = QLabel()
+        count_label.setObjectName("spacingCount")
+        length_input = angle_input = None
+        if is_line:
+            start, end = overlay["points"]
+            length_input = number_input(
+                self._line_length(overlay), 3, MIN_OVERLAY_SPACING_UM, 2 * MAX_VIEW_SIZE_UM, 0.1,
+                " um", "Length of the line; its start point stays in place", "length",
+            )
+            angle_input = number_input(
+                math.degrees(math.atan2(end.y() - start.y(), end.x() - start.x())),
+                1, -180.0, 180.0, 1.0, "\u00b0",
+                "Direction of the line from its start point, counter-clockwise from +x",
+                "angle",
+            )
+            angle_input.setWrapping(True)
+            shown_geometry = (length_input.value(), angle_input.value())
+            dx_input = spacing_input(
+                overlay.get("spacing", MIN_OVERLAY_SPACING_UM),
+                "Distance between points along the line", "spacing",
+            )
+            dy_input = None
+            layout.addRow("Length", length_input)
+            layout.addRow("Angle", angle_input)
+            layout.addRow("Spacing", dx_input)
         else:
-            dx_input.setValue(um_to_nm(overlay.get("spacing_x", MIN_OVERLAY_SPACING_UM)))
-            dy_input.setValue(um_to_nm(overlay.get("spacing_y", MIN_OVERLAY_SPACING_UM)))
+            dx_input = spacing_input(
+                overlay.get("spacing_x", MIN_OVERLAY_SPACING_UM), "Distance between points along x", "dx"
+            )
+            dy_input = spacing_input(
+                overlay.get("spacing_y", MIN_OVERLAY_SPACING_UM), "Distance between points along y", "dy"
+            )
             layout.addRow("dx", dx_input)
             layout.addRow("dy", dy_input)
+        layout.addRow("Points", count_label)
+        show_count()
 
-        dx_input.valueChanged.connect(apply_spacing)
-        dy_input.valueChanged.connect(apply_spacing)
+        for spin in (dx_input, dy_input, length_input, angle_input):
+            if spin is not None:
+                spin.valueChanged.connect(show_count)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dialog)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addRow(buttons)
+        dialog.adjustSize()
 
         dialog.move(global_position.toPoint())
-        self._defer_default_names = True
-        try:
-            result = dialog.exec()
-        finally:
-            self._defer_default_names = False
-        if result != QDialog.Accepted:
-            for key, value in original_spacing.items():
-                if value is None:
-                    overlay.pop(key, None)
-                else:
-                    overlay[key] = value
-            self.update()
+        if dialog.exec() != QDialog.Accepted:
             return
 
-        dx_input.interpretText()
-        dy_input.interpretText()
-        apply_spacing()
+        for spin in (dx_input, dy_input, length_input, angle_input):
+            if spin is not None:
+                spin.interpretText()
+        apply_edits(overlay)
+        self.update()
 
     def _draw_axes(self, painter, canvas):
         painter.setPen(QPen(self.axis_line_color, 1))
@@ -1084,15 +1825,55 @@ class ImagePreview(QWidget):
             screen = self._phys_to_screen(point)
             painter.drawEllipse(screen, 3.3, 3.3)
 
+    def _draw_measured_checks(self, painter, overlay):
+        """A green check badge beside every measured point of the overlay,
+        as in the point list."""
+        excluded = overlay.get("excluded", ())
+        points = self._generated_points(overlay)
+        measured = [
+            point for index, point in enumerate(points)
+            if index not in excluded and self._point_status(overlay, index) == POINT_MEASURED
+        ]
+        if not measured:
+            return
+        painter.save()
+        check = QPen(QColor(POINT_STATUS_COLORS[POINT_MEASURED]), 2)
+        check.setCapStyle(Qt.RoundCap)
+        check.setJoinStyle(Qt.RoundJoin)
+        for point in measured:
+            # Above right of the point, on a dark disc that keeps it readable
+            # on any colormap.
+            center = self._phys_to_screen(point) + QPointF(
+                MEASURED_CHECK_OFFSET, -MEASURED_CHECK_OFFSET
+            )
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(15, 23, 42, 200))
+            painter.drawEllipse(center, MEASURED_CHECK_RADIUS, MEASURED_CHECK_RADIUS)
+            painter.setPen(check)
+            painter.setBrush(Qt.NoBrush)
+            r = MEASURED_CHECK_RADIUS
+            painter.drawPolyline(QPolygonF([
+                center + QPointF(-0.55 * r, 0.0),
+                center + QPointF(-0.15 * r, 0.42 * r),
+                center + QPointF(0.6 * r, -0.45 * r),
+            ]))
+        painter.restore()
+
     def _draw_highlighted_points(self, painter):
         if not self.highlighted_points:
             return
         points = self.overlay_points()
-        painter.setPen(QPen(QColor("#facc15"), 2))
         painter.setBrush(Qt.NoBrush)
+        # A dark halo under each ring keeps any colour readable on any colormap.
+        halo = QPen(QColor(0, 0, 0, 150), 4)
         for index in self.highlighted_points:
-            if 0 <= index < len(points):
-                painter.drawEllipse(self._phys_to_screen(QPointF(*points[index])), 8, 8)
+            if not 0 <= index < len(points):
+                continue
+            center = self._phys_to_screen(QPointF(*points[index]))
+            painter.setPen(halo)
+            painter.drawEllipse(center, 8, 8)
+            painter.setPen(QPen(QColor(self.highlight_colors.get(index, HIGHLIGHT_RING_COLOR)), 2))
+            painter.drawEllipse(center, 8, 8)
 
     def _draw_handles(self, painter, overlay):
         handle_points = []
@@ -1133,7 +1914,9 @@ class ImagePreview(QWidget):
                 painter.drawEllipse(rect)
             self._draw_overlay_points(painter, overlay)
 
-        if selected:
+        self._draw_measured_checks(painter, overlay)
+        # A locked overlay cannot be reshaped, so it shows no handles.
+        if selected and not self.overlay_locked(overlay):
             self._draw_handles(painter, overlay)
 
     def _draw_tip_position_marker(self, painter, canvas):
@@ -1190,6 +1973,9 @@ class ImagePreview(QWidget):
                 geometry.scanner_position_y - y_half,
             ))
             painter.drawImage(QRectF(top_left, bottom_right), self.image)
+        reference_rect = self.reference_image_rect()
+        if reference_rect is not None:
+            painter.drawImage(reference_rect, self.reference_image)
         painter.restore()
 
         grid_value = 0 if self.image is None and self.theme_background.lightness() > 127 else 255
@@ -1335,6 +2121,13 @@ class ImagePreview(QWidget):
         index, mode = self._hit_test(event.position(), reference_only=reference_only)
         if index is not None:
             self.selected_overlay = index
+            if self.overlay_locked(self.overlays[index]):
+                # Measured points stay where they were measured: the overlay
+                # can be selected (and deleted) but not moved, resized or
+                # re-gridded.
+                self.drag_mode = None
+                self.update()
+                return
             if self.active_tool == "paint":
                 self._paint_overlay_grid(self.overlays[index])
                 self.drag_mode = None
@@ -1431,6 +2224,8 @@ class ImagePreview(QWidget):
 
         if overlay["type"] in ("point", "scan_region"):
             return
+        if self.overlay_locked(overlay):
+            return
         self._show_spacing_dialog(overlay, event.globalPosition())
 
     def wheelEvent(self, event):
@@ -1485,6 +2280,90 @@ def read_simulated_spectrum(path):
     if not any(name not in SPECTRUM_AXIS_COLUMNS for name in spectra):
         raise ValueError("No spectral channels found in the file.")
     return {"interferograms": None, "spectra": spectra}
+
+
+def read_reference_spectrum(path):
+    """Read a neaSNOM spectrum file to use as a reference spectrum.
+
+    Returns a dict with the reference's name (the header's Description, or
+    the file name), its channels and the file path.
+    """
+    from pySNOM.readers import NeaSpectralReader
+
+    path = Path(path)
+    data, params = NeaSpectralReader(str(path)).read()
+    spectra = {name: np.asarray(values, dtype=float) for name, values in data.items()}
+    if not any(name not in SPECTRUM_AXIS_COLUMNS for name in spectra):
+        raise ValueError("No spectral channels found in the file.")
+    description = params.get("Description") if hasattr(params, "get") else None
+    return {"name": str(description or path.stem), "spectra": spectra, "path": path, "source": path.name}
+
+
+def spectrum_datatype(channel):
+    """pySNOM DataType of a spectrum channel: a name ending in A after the
+    harmonic number is an amplitude (O2A), one ending in P a phase (O2P).
+    Other channels (Z, ...) return None and are not normalized."""
+    if DataTypes is None or len(channel) < 2 or not channel[-2].isdigit():
+        return None
+    return {"A": DataTypes.Amplitude, "P": DataTypes.Phase}.get(channel[-1])
+
+
+def read_simulated_sequence_spectra(folder):
+    """Read the raw (not normalised) spectra of every "NF S" measurement in a folder.
+
+    Each subfolder whose name contains "NF S" holds one point spectrum; only
+    its files named "...NF S ... Spectra..." are read, not the normalised
+    "...NF S NORM ..." ones. Subfolders are
+    taken in name order, which is acquisition order (names start with the
+    date and time). Returns one dict per file with the point's name
+    (the header's Description), its scanner position in um, the spectrum
+    channels and the header parameters.
+    """
+    from pySNOM.readers import NeaSpectralReader
+
+    folder = Path(folder)
+    if not folder.is_dir():
+        raise FileNotFoundError(f"Folder not found: {folder}")
+    records = []
+    for subfolder in sorted(path for path in folder.iterdir() if path.is_dir() and "NF S" in path.name):
+        for path in sorted(subfolder.iterdir()):
+            name = path.name
+            if not (path.is_file() and "NF S" in name and "Spectra" in name and "NORM" not in name):
+                continue
+            data, params = NeaSpectralReader(str(path)).read()
+            x, y = (float(value) for value in params["ScannerCenterPosition"][:2])
+            records.append({
+                "name": str(params.get("Description") or path.stem),
+                "position": (x, y),
+                "spectra": {name: np.asarray(values, dtype=float) for name, values in data.items()},
+                "parameters": params,
+                "path": path,
+            })
+    if not records:
+        raise ValueError(f"No 'NF S' spectra files (without NORM) found in {folder}")
+    return records
+
+
+@functools.lru_cache(maxsize=1)
+def colormap_names():
+    """Names of the colormaps offered in the colormap choosers, alphabetical."""
+    from cmap import Catalog
+
+    return tuple(sorted(
+        Catalog().unique_keys(prefer_short_names=True, normalized_names=False),
+        key=str.lower,
+    ))
+
+
+def colormap_colors(name, count):
+    """`count` colours (hex) evenly spaced along a colormap, from start to end."""
+    from cmap import Colormap
+
+    if count <= 0:
+        return []
+    positions = np.linspace(0.0, 1.0, count) if count > 1 else np.array([0.5])
+    samples = np.asarray(Colormap(name)(positions), dtype=float)
+    return [QColor.fromRgbF(*sample[:3]).name() for sample in samples]
 
 
 def style_combo_popup(combo, colors, highlight):
@@ -1550,12 +2429,7 @@ class ColormapPopup(FloatingPanel):
 
     def __init__(self, owner):
         super().__init__(owner, "colormapPopup")
-        from cmap import Catalog
-
-        names = sorted(
-            Catalog().unique_keys(prefer_short_names=True, normalized_names=False),
-            key=str.lower,
-        )
+        names = colormap_names()
         layout = QFormLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setVerticalSpacing(6)
@@ -1589,6 +2463,12 @@ class ColormapPopup(FloatingPanel):
         spin.setMinimumWidth(130)
         return spin
 
+    def show_colormap(self, name):
+        """Show the colormap in use without re-applying it."""
+        self.colormap_box.blockSignals(True)
+        self.colormap_box.setCurrentText(name)
+        self.colormap_box.blockSignals(False)
+
     def _emit_range(self):
         self._editing = True
         try:
@@ -1606,6 +2486,215 @@ class ColormapPopup(FloatingPanel):
                 spin.setSingleStep((high - low) / 50.0)
             spin.setValue(value)
             spin.blockSignals(False)
+
+
+class AxisLimitsPopup(FloatingPanel):
+    """Floating panel to fix the spectrum plot's x and y axis limits.
+
+    Editing a limit fixes that axis. Unticking "Fixed" only unlocks it: the
+    view stays where it is and the mouse can move it again. "Auto" and
+    "Autoscale Y" rescale on request. limits_changed carries the axis ("x" or
+    "y") and its (low, high) limits, or None when the axis is unlocked.
+    """
+
+    limits_changed = Signal(str, object)
+    autoscale_requested = Signal()
+    autoscale_y_requested = Signal()
+
+    AXES = (("x", "X (cm⁻¹)", 2), ("y", "Y", 6))
+
+    def __init__(self, owner):
+        super().__init__(owner, "axisLimitsPopup")
+        layout = QGridLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setHorizontalSpacing(8)
+        layout.setVerticalSpacing(6)
+        layout.addWidget(QLabel("Min"), 0, 1)
+        layout.addWidget(QLabel("Max"), 0, 2)
+        self.min_spins, self.max_spins, self.fixed_boxes = {}, {}, {}
+        for row, (axis, label, decimals) in enumerate(self.AXES, start=1):
+            low, high = self._spin(decimals), self._spin(decimals)
+            fixed = QCheckBox("Fixed")
+            fixed.setToolTip(f"Keep the {axis} axis at these limits")
+            layout.addWidget(QLabel(label), row, 0)
+            layout.addWidget(low, row, 1)
+            layout.addWidget(high, row, 2)
+            layout.addWidget(fixed, row, 3)
+            self.min_spins[axis], self.max_spins[axis], self.fixed_boxes[axis] = low, high, fixed
+            low.valueChanged.connect(lambda _value, axis=axis: self._limit_edited(axis))
+            high.valueChanged.connect(lambda _value, axis=axis: self._limit_edited(axis))
+            fixed.toggled.connect(lambda checked, axis=axis: self._fixed_toggled(axis, checked))
+        self.autoscale_y_button = QPushButton("Autoscale Y")
+        self.autoscale_y_button.setToolTip(
+            "Lock the x axis at the displayed range and fit y to the data shown"
+        )
+        self.autoscale_y_button.clicked.connect(self.autoscale_y_requested)
+        self.auto_button = QPushButton("Auto")
+        self.auto_button.setToolTip("Scale both axes automatically")
+        self.auto_button.clicked.connect(self.reset_to_auto)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.autoscale_y_button)
+        buttons.addWidget(self.auto_button)
+        layout.addLayout(buttons, len(self.AXES) + 1, 0, 1, 4)
+
+    @staticmethod
+    def _spin(decimals):
+        spin = QDoubleSpinBox()
+        spin.setLocale(QLocale.c())
+        spin.setDecimals(decimals)
+        spin.setRange(-1e12, 1e12)
+        spin.setKeyboardTracking(False)
+        spin.setMinimumWidth(110)
+        return spin
+
+    def limits(self, axis):
+        low, high = self.min_spins[axis].value(), self.max_spins[axis].value()
+        return (low, high) if high > low else None
+
+    def _limit_edited(self, axis):
+        if self.fixed_boxes[axis].isChecked():
+            self._emit(axis)
+        else:
+            # Checking the box emits the limits through _fixed_toggled.
+            self.fixed_boxes[axis].setChecked(True)
+
+    def _fixed_toggled(self, axis, checked):
+        if checked:
+            self._emit(axis)
+        else:
+            self.limits_changed.emit(axis, None)
+
+    def _emit(self, axis):
+        limits = self.limits(axis)
+        if limits is not None:  # Wait until max is above min.
+            self.limits_changed.emit(axis, limits)
+
+    def apply_theme(self, colors):
+        super().apply_theme(colors)
+        # Colour the checkbox text through the palette: a stylesheet rule would
+        # replace the native indicator and hide the unchecked box.
+        for box in self.fixed_boxes.values():
+            palette = box.palette()
+            palette.setColor(QPalette.WindowText, QColor(colors["text"]))
+            box.setPalette(palette)
+
+    def set_fixed_limits(self, axis, limits):
+        """Fix an axis at (low, high) as if typed in, and report it."""
+        low, high = limits
+        for spin, value in ((self.min_spins[axis], low), (self.max_spins[axis], high)):
+            spin.blockSignals(True)
+            spin.setValue(value)
+            spin.blockSignals(False)
+        box = self.fixed_boxes[axis]
+        box.blockSignals(True)
+        box.setChecked(True)
+        box.blockSignals(False)
+        self._emit(axis)
+
+    def reset_to_auto(self):
+        for box in self.fixed_boxes.values():
+            box.setChecked(False)
+        self.autoscale_requested.emit()
+
+    def show_view_range(self, x_range, y_range):
+        """Show the plotted range in the editors of axes that are not fixed."""
+        for axis, (low, high) in (("x", x_range), ("y", y_range)):
+            if self.fixed_boxes[axis].isChecked():
+                continue
+            for spin, value in ((self.min_spins[axis], low), (self.max_spins[axis], high)):
+                spin.blockSignals(True)
+                spin.setValue(value)
+                spin.blockSignals(False)
+
+
+class PhaseRotationPopup(FloatingPanel):
+    """Floating panel with the parameters of pySNOM's RotatePhase.
+
+    The rotation is `degree` at `wn_ref` and scales linearly with wavenumber,
+    or, with "Constant shift", is `degree` everywhere (wn_ref is then unused).
+    Editing a parameter switches the rotation on. `changed` is emitted on
+    every change.
+    """
+
+    changed = Signal()
+
+    def __init__(self, owner):
+        super().__init__(owner, "phaseRotationPopup")
+        layout = QFormLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setVerticalSpacing(6)
+
+        self.enabled_box = QCheckBox("Rotate phase")
+        self.enabled_box.setToolTip("Apply the phase rotation to the displayed phase spectra")
+        self.degree_spin = self._spin(-3600.0, 3600.0, 2, " \u00b0")
+        self.degree_spin.setValue(0.0)
+        self.degree_spin.setToolTip(
+            "Rotation in degrees: at Ref ({} cm\u207b\u00b9) (scaled linearly with wavenumber),\n"
+            "or everywhere with a constant shift"
+        )
+        self.wn_ref_spin = self._spin(0.01, 100000.0, 1, " cm\u207b\u00b9")
+        self.wn_ref_spin.setValue(1000.0)
+        self.wn_ref_spin.setToolTip("Reference wavenumber at which the rotation equals the degree")
+        self.constant_box = QCheckBox("Constant shift")
+        self.constant_box.setToolTip("Shift the phase by the same angle at every wavenumber")
+        self.note_label = QLabel("Applies to phase channels (\u2026P) only")
+        self.note_label.setObjectName("popupNote")
+
+        layout.addRow(self.enabled_box)
+        layout.addRow("Angle", self.degree_spin)
+        layout.addRow("Ref", self.wn_ref_spin)
+        layout.addRow(self.constant_box)
+        layout.addRow(self.note_label)
+
+        self.enabled_box.toggled.connect(self._emit_changed)
+        self.constant_box.toggled.connect(self._constant_toggled)
+        self.degree_spin.valueChanged.connect(self._parameter_edited)
+        self.wn_ref_spin.valueChanged.connect(self._parameter_edited)
+
+    @staticmethod
+    def _spin(minimum, maximum, decimals, suffix):
+        spin = QDoubleSpinBox()
+        spin.setLocale(QLocale.c())
+        spin.setRange(minimum, maximum)
+        spin.setDecimals(decimals)
+        spin.setSuffix(suffix)
+        spin.setKeyboardTracking(False)
+        spin.setMinimumWidth(130)
+        return spin
+
+    def is_enabled(self):
+        return self.enabled_box.isChecked()
+
+    def parameters(self):
+        """Keyword arguments for RotatePhase."""
+        return {
+            "degree": self.degree_spin.value(),
+            "wn_ref": self.wn_ref_spin.value(),
+            "constant_shift": self.constant_box.isChecked(),
+        }
+
+    def _constant_toggled(self, checked):
+        self.wn_ref_spin.setEnabled(not checked)
+        self._parameter_edited()
+
+    def _parameter_edited(self, *_):
+        if self.enabled_box.isChecked():
+            self._emit_changed()
+        else:
+            # Checking the box emits changed through its toggled signal.
+            self.enabled_box.setChecked(True)
+
+    def _emit_changed(self, *_):
+        self.changed.emit()
+
+    def apply_theme(self, colors):
+        super().apply_theme(colors)
+        # As in AxisLimitsPopup: colour checkbox text through the palette.
+        for box in (self.enabled_box, self.constant_box):
+            palette = box.palette()
+            palette.setColor(QPalette.WindowText, QColor(colors["text"]))
+            box.setPalette(palette)
+        self.note_label.setStyleSheet(f"color: {colors['muted']}; font-size: 11px;")
 
 
 class OverlayToolButton(QToolButton):
@@ -1662,13 +2751,62 @@ class NoPopUpQComboBox(QComboBox):
             self.setCurrentIndex(new_index)
 
 
-class RapidPointItem(QWidget):
-    """One row of the measurement point list: index, editable name, coordinates."""
+def point_status_pixmap(status, size=16):
+    """Icon of a point's measurement state: a grey open circle when not
+    measured, a blue hourglass while measuring, a green check when measured."""
+    ratio = 2.0
+    pixmap = QPixmap(int(size * ratio), int(size * ratio))
+    pixmap.setDevicePixelRatio(ratio)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    color = QColor(POINT_STATUS_COLORS.get(status, POINT_STATUS_COLORS[POINT_PENDING]))
+    s = float(size)
+    pen = QPen(color, s * 0.12)
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    painter.setPen(pen)
+    if status == POINT_MEASURED:
+        painter.drawPolyline(QPolygonF([
+            QPointF(s * 0.18, s * 0.52), QPointF(s * 0.40, s * 0.74), QPointF(s * 0.82, s * 0.28),
+        ]))
+    elif status == POINT_MEASURING:
+        top, bottom, left, right = s * 0.14, s * 0.86, s * 0.24, s * 0.76
+        painter.drawLine(QPointF(left - s * 0.04, top), QPointF(right + s * 0.04, top))
+        painter.drawLine(QPointF(left - s * 0.04, bottom), QPointF(right + s * 0.04, bottom))
+        painter.drawPolyline(QPolygonF([
+            QPointF(left, top), QPointF(right, top), QPointF(s * 0.5, s * 0.5),
+            QPointF(right, bottom), QPointF(left, bottom), QPointF(s * 0.5, s * 0.5),
+            QPointF(left, top),
+        ]))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(color)
+        # Sand: some left in the top bulb, a heap in the bottom one.
+        painter.drawPolygon(QPolygonF([
+            QPointF(s * 0.36, s * 0.30), QPointF(s * 0.64, s * 0.30), QPointF(s * 0.5, s * 0.44),
+        ]))
+        painter.drawPolygon(QPolygonF([
+            QPointF(s * 0.30, s * 0.82), QPointF(s * 0.70, s * 0.82), QPointF(s * 0.5, s * 0.66),
+        ]))
+    else:
+        painter.drawEllipse(QPointF(s * 0.5, s * 0.5), s * 0.32, s * 0.32)
+    painter.end()
+    return pixmap
+
+
+class ListRowItem(QWidget):
+    """One row of a list in the parameter panel: index, editable name, a
+    detail line and a delete button."""
 
     name_edited = Signal(str)
     delete_clicked = Signal()
 
-    def __init__(self, number, x, y, name="", parent=None):
+    NAME_PLACEHOLDER = "Name"
+    NAME_TOOLTIP = ""
+    DELETE_TOOLTIP = "Delete this row"
+    DELETE_NAME = "Delete row"
+
+    def __init__(self, parent=None):
         super().__init__(parent)
         self.setLocale(QLocale.c())
         layout = QGridLayout(self)
@@ -1683,8 +2821,8 @@ class RapidPointItem(QWidget):
 
         self.name_edit = QLineEdit()
         self.name_edit.setObjectName("pointName")
-        self.name_edit.setPlaceholderText("Point name")
-        self.name_edit.setToolTip("Name / title of this measurement point")
+        self.name_edit.setPlaceholderText(self.NAME_PLACEHOLDER)
+        self.name_edit.setToolTip(self.NAME_TOOLTIP)
         self.name_edit.setClearButtonEnabled(True)
         self.name_edit.textEdited.connect(self.name_edited)
 
@@ -1694,25 +2832,36 @@ class RapidPointItem(QWidget):
         self.delete_button = QToolButton()
         self.delete_button.setObjectName("pointDeleteButton")
         self.delete_button.setText("\u2715")
-        self.delete_button.setToolTip("Delete this point")
-        self.delete_button.setAccessibleName("Delete point")
+        self.delete_button.setToolTip(self.DELETE_TOOLTIP)
+        self.delete_button.setAccessibleName(self.DELETE_NAME)
         self.delete_button.setFixedSize(24, 24)
         self.delete_button.clicked.connect(self.delete_clicked)
 
         layout.addWidget(self.index_label, 0, 0)
         layout.addWidget(self.name_edit, 0, 1)
-        layout.addWidget(self.delete_button, 0, 2)
-        layout.addWidget(self.coordinates_label, 1, 1, 1, 2)
+        # Column 2 is left for an optional status icon.
+        layout.addWidget(self.delete_button, 0, 3)
+        layout.addWidget(self.coordinates_label, 1, 1, 1, 3)
         layout.setColumnStretch(1, 1)
-        self.set_point(number, x, y, name)
+        self._layout = layout
 
-    def set_point(self, number, x, y, name):
+    def set_row(self, number, name, detail):
         self.index_label.setText(f"{number}")
-        self.coordinates_label.setText(f"x = {x:.4f} um    y = {y:.4f} um")
+        self.coordinates_label.setText(detail)
         # Only touch the editor when the text really differs, so updates that
         # echo the user's own typing never move the cursor.
         if self.name_edit.text() != name:
             self.name_edit.setText(name)
+
+    def set_marker_color(self, color):
+        """Colour the point number like its curve in the spectrum plot (None resets)."""
+        self.index_label.setStyleSheet(f"color: {color}; font-weight: 700;" if color else "")
+
+    def set_name_editable(self, editable, tooltip=None):
+        self.name_edit.setReadOnly(not editable)
+        self.name_edit.setClearButtonEnabled(editable)
+        self.name_edit.setFocusPolicy(Qt.StrongFocus if editable else Qt.NoFocus)
+        self.name_edit.setToolTip(self.NAME_TOOLTIP if tooltip is None else tooltip)
 
     def name(self):
         return self.name_edit.text()
@@ -1721,12 +2870,441 @@ class RapidPointItem(QWidget):
         return self.coordinates_label.text()
 
 
+class RapidPointItem(ListRowItem):
+    """One row of the measurement point list: index, name, coordinates.
+
+    A point's name is a fixed prefix (P<number>) shown beside the field,
+    followed by the text typed in the field. A linescan point shows its whole
+    name, read-only, and no prefix."""
+
+    NAME_PLACEHOLDER = "Name"
+    NAME_TOOLTIP = "Added to the point's P number: P3 and Gold edge make P3_Gold edge"
+    DELETE_TOOLTIP = "Delete this point"
+    DELETE_NAME = "Delete point"
+
+    def __init__(self, number, x, y, name="", status=POINT_PENDING, parent=None, prefix=""):
+        super().__init__(parent)
+        self.status = None
+        self.prefix_label = QLabel()
+        self.prefix_label.setObjectName("pointPrefix")
+        name_box = QWidget()
+        name_layout = QHBoxLayout(name_box)
+        name_layout.setContentsMargins(0, 0, 0, 0)
+        name_layout.setSpacing(4)
+        self._layout.removeWidget(self.name_edit)
+        name_layout.addWidget(self.prefix_label)
+        name_layout.addWidget(self.name_edit, 1)
+        self._layout.addWidget(name_box, 0, 1)
+        self.status_label = QLabel()
+        self.status_label.setObjectName("pointStatus")
+        self.status_label.setFixedSize(18, 18)
+        self.status_label.setAlignment(Qt.AlignCenter)
+        self._layout.addWidget(self.status_label, 0, 2)
+        self.set_point(number, x, y, name, prefix)
+        self.set_status(status)
+
+    def set_point(self, number, x, y, name, prefix=""):
+        """`name` is the field's text: the typed part, or a linescan point's whole name."""
+        self.prefix_label.setText(prefix)
+        self.prefix_label.setVisible(bool(prefix))
+        self.set_row(number, name, f"x = {x:.4f} um    y = {y:.4f} um")
+
+    def full_name(self):
+        return point_display_name(self.prefix_label.text(), self.name()) if self.prefix_label.text() else self.name()
+
+    def set_status(self, status):
+        """Show the measurement state: POINT_PENDING, POINT_MEASURING or POINT_MEASURED."""
+        if status == self.status:
+            return
+        self.status = status
+        self.status_label.setPixmap(point_status_pixmap(status))
+        tooltip = POINT_STATUS_TOOLTIPS.get(status, "")
+        self.status_label.setToolTip(tooltip)
+        self.status_label.setAccessibleName(tooltip)
+
+
+def linescan_status(statuses):
+    """One state for a linescan or areascan: measured when all its points are, measuring
+    while any point is or once some are measured, else pending."""
+    if statuses and all(status == POINT_MEASURED for status in statuses):
+        return POINT_MEASURED
+    if any(status in (POINT_MEASURING, POINT_MEASURED) for status in statuses):
+        return POINT_MEASURING
+    return POINT_PENDING
+
+
+class ScanGroupItem(QWidget):
+    """Header row of the points cast by one line (a linescan) or one
+    rectangle or ellipse (an areascan): a chevron that shows or hides the
+    points, the group's editable name, its geometry, a status icon summing up
+    its points and a delete button for the whole group."""
+
+    KIND_WORDS = {"line": "linescan", "area": "areascan"}
+
+    toggled = Signal()
+    delete_clicked = Signal()
+    name_edited = Signal(str)
+
+    def __init__(self, group, parent=None):
+        super().__init__(parent)
+        self.setLocale(QLocale.c())
+        self.status = None
+        self.statuses = []
+        self.kind = group.get("kind", "line")
+        word = self.KIND_WORDS[self.kind]
+        layout = QGridLayout(self)
+        layout.setContentsMargins(2, 4, 4, 4)
+        layout.setHorizontalSpacing(6)
+        layout.setVerticalSpacing(2)
+
+        self.toggle_button = QToolButton()
+        self.toggle_button.setObjectName("linescanToggle")
+        self.toggle_button.setFixedSize(22, 22)
+        self.toggle_button.setAutoRaise(True)
+        self.toggle_button.clicked.connect(self.toggled)
+
+        self.name_edit = QLineEdit()
+        self.name_edit.setObjectName("linescanName")
+        self.name_edit.setPlaceholderText(f"{word.capitalize()} name")
+        self.name_edit.setToolTip(f"Name / title of this {word}; its points are named after it")
+        self.name_edit.setClearButtonEnabled(True)
+        self.name_edit.textEdited.connect(self.name_edited)
+        self.detail_label = QLabel()
+        self.detail_label.setObjectName("pointCoordinates")
+
+        self.status_label = QLabel()
+        self.status_label.setObjectName("pointStatus")
+        self.status_label.setFixedSize(18, 18)
+        self.status_label.setAlignment(Qt.AlignCenter)
+
+        self.delete_button = QToolButton()
+        self.delete_button.setObjectName("pointDeleteButton")
+        self.delete_button.setText("✕")
+        self.delete_button.setToolTip(f"Delete this {word} and all its points")
+        self.delete_button.setAccessibleName(f"Delete {word}")
+        self.delete_button.setFixedSize(24, 24)
+        self.delete_button.clicked.connect(self.delete_clicked)
+
+        layout.addWidget(self.toggle_button, 0, 0)
+        layout.addWidget(self.name_edit, 0, 1)
+        layout.addWidget(self.status_label, 0, 2)
+        layout.addWidget(self.delete_button, 0, 3)
+        layout.addWidget(self.detail_label, 1, 1, 1, 3)
+        layout.setColumnStretch(1, 1)
+        self.set_expanded(False)
+        self.set_group(group)
+        self.set_statuses([POINT_PENDING] * group["count"])
+
+    def set_group(self, group):
+        self.group = group
+        name = group.get("name", "")
+        # Only touch the editor when the text differs, so updates that echo
+        # the user's own typing never move the cursor.
+        if self.name_edit.text() != name:
+            self.name_edit.setText(name)
+        self._show_detail()
+
+    def _show_detail(self):
+        group = self.group
+        count = group["count"]
+        measured = sum(status == POINT_MEASURED for status in self.statuses)
+        progress = f"{measured}/{count} measured · " if 0 < measured < count else ""
+        if self.kind == "line":
+            geometry = f"{group['length']:.3f} um \u00b7 {group['angle']:.1f}\u00b0"
+        else:
+            geometry = (
+                f"{group['rows']} \u00d7 {group['columns']} grid \u00b7 "
+                f"{group['width']:.3f} \u00d7 {group['height']:.3f} um"
+            )
+        self.detail_label.setText(
+            f"{progress}{count} point{'' if count == 1 else 's'} \u00b7 {geometry}"
+        )
+
+    def set_expanded(self, expanded):
+        self.expanded = expanded
+        self.toggle_button.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
+        self.toggle_button.setToolTip("Hide the points" if expanded else "Show the points")
+
+    def set_statuses(self, statuses):
+        self.statuses = list(statuses)
+        status = linescan_status(self.statuses)
+        if status != self.status:
+            self.status = status
+            self.status_label.setPixmap(point_status_pixmap(status))
+            tooltip = POINT_STATUS_TOOLTIPS.get(status, "")
+            self.status_label.setToolTip(tooltip)
+            self.status_label.setAccessibleName(tooltip)
+        self._show_detail()
+
+    def title(self):
+        return self.name_edit.text()
+
+    def detail_text(self):
+        return self.detail_label.text()
+
+
+LinescanItem = ScanGroupItem
+
+
+class RapidPointTree(QTreeWidget):
+    """The measurement point list. Its top-level rows (single points and
+    linescans) can be dragged into a new order; the points inside a
+    linescan cannot, and nothing can be dropped into a linescan.
+
+    A drop does not move the rows itself: it emits `rows_moved` with the new
+    order of the top-level rows, and the list is rebuilt from the points in
+    their new order (item widgets would not survive a move anyway)."""
+
+    rows_moved = Signal(list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QAbstractItemView.InternalMove)
+        self.setDefaultDropAction(Qt.MoveAction)
+
+    @staticmethod
+    def moved_order(count, rows, target):
+        """Order of `count` rows after moving `rows` before row `target`
+        (count = to the end): the moved rows keep their own order."""
+        rows = sorted(set(row for row in rows if 0 <= row < count))
+        rest = [row for row in range(count) if row not in rows]
+        position = target - sum(1 for row in rows if row < target)
+        return rest[:position] + rows + rest[position:]
+
+    def move_rows(self, rows, target):
+        """Move the top-level `rows` before top-level row `target`."""
+        order = self.moved_order(self.topLevelItemCount(), rows, target)
+        if order != list(range(self.topLevelItemCount())):
+            self.rows_moved.emit(order)
+
+    def _dragged_rows(self):
+        return sorted(
+            self.indexOfTopLevelItem(item) for item in self.selectedItems() if item.parent() is None
+        )
+
+    def _drop_target(self, event):
+        """Top-level row the drop goes before, or None where it may not go."""
+        position = event.position().toPoint()
+        item = self.itemAt(position)
+        if item is None:
+            return self.topLevelItemCount()
+        if item.parent() is not None:
+            return None  # inside a linescan
+        row = self.indexOfTopLevelItem(item)
+        rect = self.visualItemRect(item)
+        return row + 1 if position.y() > rect.center().y() else row
+
+    def dragMoveEvent(self, event):
+        if event.source() is not self or not self._dragged_rows() or self._drop_target(event) is None:
+            event.ignore()
+            return
+        super().dragMoveEvent(event)
+        event.accept()
+
+    def dropEvent(self, event):
+        target = self._drop_target(event) if event.source() is self else None
+        rows = self._dragged_rows()
+        # Ignored, so Qt neither moves nor removes the dragged rows; the list
+        # is rebuilt in the new order once the drag is over.
+        event.setDropAction(Qt.IgnoreAction)
+        event.ignore()
+        if target is not None and rows:
+            QTimer.singleShot(0, lambda: self.move_rows(rows, target))
+
+
+class VerticalResizeGrip(QWidget):
+    """A thin handle below `target`: dragging it up or down sets the
+    target's height between `minimum` and `maximum` pixels; a double click
+    restores the height it had when the grip was made."""
+
+    resized = Signal(int)
+
+    def __init__(self, target, minimum, maximum, parent=None):
+        super().__init__(parent)
+        self.target = target
+        self.minimum = minimum
+        self.maximum = maximum
+        self.default_height = self.target_height()
+        self._drag_start = None
+        self._color = QColor("#a6a6a6")
+        self.setFixedHeight(10)
+        self.setCursor(Qt.SizeVerCursor)
+        self.setToolTip("Drag to resize the list; double-click to restore its size")
+        self.setAccessibleName("Resize list")
+
+    def set_color(self, color):
+        self._color = QColor(color)
+        self.update()
+
+    def target_height(self):
+        """The target's (fixed) height, also before it is laid out."""
+        target = self.target
+        if target.minimumHeight() == target.maximumHeight():
+            return target.minimumHeight()
+        return max(target.height(), self.minimum)
+
+    def set_target_height(self, height):
+        height = int(round(min(max(height, self.minimum), self.maximum)))
+        if height != self.target_height() or self.target.maximumHeight() != height:
+            self.target.setFixedHeight(height)
+            self.resized.emit(height)
+        return height
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag_start = (event.globalPosition().y(), self.target_height())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_start is not None:
+            start_y, start_height = self._drag_start
+            self.set_target_height(start_height + event.globalPosition().y() - start_y)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._drag_start is not None:
+            self._drag_start = None
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.set_target_height(self.default_height)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(self._color)
+        width = 36
+        x = (self.width() - width) / 2
+        for offset in (-2, 1):
+            painter.drawRoundedRect(QRectF(x, self.height() / 2 + offset, width, 1.5), 0.75, 0.75)
+
+
+class DriftPlot(QWidget):
+    """Overall drift in x and y during a drift-corrected sequence: the sum of
+    the drifts measured up to each step, one point per measured drift. A
+    legend above the plot never covers the curves. Without pyqtgraph only a
+    note is shown, and the drifts are still kept."""
+
+    def __init__(self, x_label, theme_colors, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self._drifts = []
+        self.curves = {}
+        self.plot = None
+        self.zero_line = None
+        if pg is None:
+            layout.addWidget(QLabel("Install pyqtgraph to show the drift"))
+            return
+        plot = RoundedPlotWidget()
+        plot.getPlotItem().layout.setContentsMargins(8, 10, 10, 6)
+        plot.setFixedHeight(220)
+        plot.setLabel("bottom", x_label)
+        plot.setLabel("left", "Overall drift", units="\u00b5m")
+        for axis in ("bottom", "left"):
+            plot.getAxis(axis).enableAutoSIPrefix(False)
+        self.zero_line = plot.addLine(y=0)
+        for axis, color in DRIFT_CURVE_COLORS.items():
+            self.curves[axis] = plot.plot(
+                [], [], name=axis,
+                pen=pg.mkPen(color, width=2),
+                symbol="o", symbolSize=5, symbolPen=None, symbolBrush=color,
+            )
+        self.plot = plot
+        self.legend = QLabel(
+            " &nbsp; ".join(
+                f'<span style="color:{color}">\u25cf</span> {axis}'
+                for axis, color in DRIFT_CURVE_COLORS.items()
+            )
+        )
+        self.legend.setObjectName("sequenceDriftLegend")
+        self.legend.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        layout.addWidget(self.legend)
+        layout.addWidget(plot)
+        self.set_theme_colors(theme_colors)
+
+    def set_theme_colors(self, colors):
+        if self.plot is None:
+            return
+        self.plot.setBackground(colors["card"])
+        for axis in ("bottom", "left"):
+            self.plot.getAxis(axis).setPen(colors["text"])
+            self.plot.getAxis(axis).setTextPen(colors["text"])
+        self.zero_line.setPen(pg.mkPen(colors["muted"], width=1, style=Qt.DashLine))
+
+    def clear(self):
+        self._drifts = []
+        self._draw()
+
+    def add(self, index, drift):
+        """Add the drift (x, y) in um measured at step `index`."""
+        self._drifts.append((index, float(drift[0]), float(drift[1])))
+        self._draw()
+
+    def drifts(self):
+        """The drifts measured at each step as (index, x, y) tuples."""
+        return list(self._drifts)
+
+    def overall(self):
+        """Overall drift (x, y) in um at each step, as plotted: the sum of the
+        drifts measured up to that step (an array of shape (steps, 2))."""
+        steps = np.array([(x, y) for _, x, y in self._drifts], dtype=float).reshape(-1, 2)
+        return np.cumsum(steps, axis=0)
+
+    def _draw(self):
+        if self.plot is None:
+            return
+        indices = [index for index, _, _ in self._drifts]
+        overall = self.overall()
+        self.curves["x"].setData(indices, overall[:, 0])
+        self.curves["y"].setData(indices, overall[:, 1])
+        # Fit x to all steps so far after every new drift, also after the
+        # plot was zoomed or panned (which switches automatic ranging off).
+        self.plot.getViewBox().enableAutoRange(axis=pg.ViewBox.XAxis, enable=True)
+
+
+class ReferenceSpectrumItem(ListRowItem):
+    """One row of the reference spectrum list: index, editable name, file name."""
+
+    NAME_PLACEHOLDER = "Reference name"
+    NAME_TOOLTIP = "Name of this reference spectrum"
+    DELETE_TOOLTIP = "Remove this reference spectrum"
+    DELETE_NAME = "Remove reference spectrum"
+
+    def __init__(self, number, name, source, parent=None):
+        super().__init__(parent)
+        self.set_row(number, name, source)
+        # Long file names are clipped to the row; the tooltip shows them whole.
+        self.coordinates_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.coordinates_label.setToolTip(source)
+
+
 class ParameterPanel(QWidget):
     parameters_changed = Signal(object)
     active_tab_changed = Signal(str)
     rapid_points_delete_requested = Signal(list)
     rapid_points_selection_changed = Signal(list)
     rapid_point_renamed = Signal(int, str)
+    linescan_renamed = Signal(object, str)
+    rapid_points_reordered = Signal(list)
+    # Selected points whose spectra should be added to the reference list.
+    rapid_points_add_reference_requested = Signal(list)
+    # Selected reference spectrum or Apply state changed.
+    reference_spectrum_changed = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1737,17 +3315,21 @@ class ParameterPanel(QWidget):
         self._theme_colors = THEMES["Dark"]
         self.overview_map_parameters = WhiteLightScanParameters()
         self._reference_settings = WhiteLightScanParameters()
-        self.reference_area_parameters = None
+        self._reference_area_parameters = None
         self.step_scan_parameters = StepScanParameters()
         self._build_ui()
         self._load_parameters()
         self._connect_signals()
         self.parameters = self.current_parameters()
+        self._update_sequence_info()
 
     def set_theme_colors(self, colors):
         self._theme_colors = colors
         for button in self._lock_buttons:
             button.setIcon(self._lock_icon(button.isChecked()))
+        self._apply_drift_plot_theme()
+        if hasattr(self, "rapid_points_grip"):
+            self.rapid_points_grip.set_color(colors["muted"])
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -1777,8 +3359,61 @@ class ParameterPanel(QWidget):
         layout.setContentsMargins(0, 10, 0, 0)
         layout.setSpacing(10)
         layout.addWidget(self._build_sequence_group())
+        layout.addWidget(self._build_sequence_info_group())
+        layout.addWidget(self._build_sequence_drift_group())
         layout.addStretch(1)
         return tab
+
+    def _build_sequence_drift_group(self):
+        """Overall drift of the running step-scan sequence in x and y: the sum
+        of the drifts measured up to each image."""
+        group = QGroupBox("Sequence drift")
+        group.setObjectName("sequenceDrift")
+        layout = QVBoxLayout(group)
+        self.sequence_drift = DriftPlot("Image", self._theme_colors)
+        self.drift_curves = self.sequence_drift.curves
+        self.sequence_drift_plot = self.sequence_drift.plot
+        layout.addWidget(self.sequence_drift)
+        return group
+
+    def _apply_drift_plot_theme(self):
+        for name in ("sequence_drift", "rapid_drift"):
+            plot = getattr(self, name, None)
+            if plot is not None:
+                plot.set_theme_colors(self._theme_colors)
+
+    def clear_sequence_drift(self):
+        self.sequence_drift.clear()
+
+    def add_sequence_drift(self, image_index, drift):
+        """Add the drift (x, y) in um measured before image `image_index`."""
+        self.sequence_drift.add(image_index, drift)
+
+    def sequence_drifts(self):
+        """The drifts measured at each step as (image index, x, y) tuples."""
+        return self.sequence_drift.drifts()
+
+    def overall_sequence_drift(self):
+        """Overall drift (x, y) in um at each step, as plotted: the sum of the
+        drifts measured up to that step (an array of shape (steps, 2))."""
+        return self.sequence_drift.overall()
+
+    def clear_rapid_drift(self):
+        self.rapid_drift.clear()
+
+    def add_rapid_drift(self, reference, drift):
+        """Add the drift (x, y) in um measured by drift reference `reference`
+        (numbered from 0; the first one has no drift)."""
+        self.rapid_drift.add(reference, drift)
+
+    def rapid_drifts(self):
+        """The drifts measured by each drift reference as (reference, x, y)."""
+        return self.rapid_drift.drifts()
+
+    def overall_rapid_drift(self):
+        """Overall drift (x, y) in um after each drift reference, as plotted:
+        the drift correction of the rapid scan at that reference."""
+        return self.rapid_drift.overall()
 
     def _build_rapid_scan_tab(self):
         tab = QWidget()
@@ -1788,6 +3423,7 @@ class ParameterPanel(QWidget):
         layout.addWidget(self._build_rapid_scan_group())
         layout.addWidget(self._build_rapid_drift_group())
         layout.addWidget(self._build_rapid_points_group())
+        layout.addWidget(self._build_reference_spectra_group())
         layout.addStretch(1)
         return tab
 
@@ -1826,8 +3462,11 @@ class ParameterPanel(QWidget):
             self._pair_widget(self.scan_area_x, self.scan_area_y, "um", lockable=False),
         )
 
-        self.pixel_area_x = self._int_spin(0, 1000)
-        self.pixel_area_y = self._int_spin(0, 1000)
+        self.pixel_area_x = self._int_spin(0, MAX_PIXELS)
+        self.pixel_area_y = self._int_spin(0, MAX_PIXELS)
+        self.pixel_size_label = self._pixel_size_label(
+            self.scan_area_x, self.scan_area_y, self.pixel_area_x, self.pixel_area_y
+        )
         form.addRow(
             "Pixel area",
             self._pair_widget(
@@ -1839,12 +3478,22 @@ class ParameterPanel(QWidget):
         # self.integration_time = self._float_spin(0.1, 50.0, decimals=1)
         self.integration_time_combo = self._integration_time_combo()
         self.rotation = self._float_spin(0.0, 360.0, decimals=1)
+        self.scan_time_label = self._scan_time_label(
+            self.pixel_area_x, self.pixel_area_y, self.integration_time_combo
+        )
         # form.addRow("Integration time", self._unit_widget(self.integration_time, "ms"))
         form.addRow("Integration time", self._unit_widget(self.integration_time_combo, "ms"))
         form.addRow("Rotation", self._unit_widget(self.rotation, "deg"))
 
-        self.mirror_position = self._float_spin(0.0, 800.0, decimals=2)
+        self.mirror_position = self._mirror_spin(decimals=2)
         form.addRow("Mirror position", self._unit_widget(self.mirror_position, "um"))
+        # In the field column, aligned with the fields' left edge.
+        self.scan_speed_label = self._scan_speed_label(
+            self.scan_area_x, self.pixel_area_x, self.integration_time_combo
+        )
+        form.addRow("", self._info_block(
+            self.pixel_size_label, self.scan_speed_label, self.scan_time_label
+        ))
 
         self.scan_start_button = QPushButton("Start")
         form.addRow(self.scan_start_button)
@@ -1855,35 +3504,179 @@ class ParameterPanel(QWidget):
         group = QGroupBox("Step-scan sequence")
         form = QFormLayout(group)
         form.setVerticalSpacing(4)
+        # Labels centred on their fields, which are taller than the text.
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
 
-        self.ifg_start_pos = self._float_spin(-100000.0, 100000.0)
-        self.ifg_end_pos = self._float_spin(-100000.0, 100000.0)
+        self.ifg_start_pos = self._mirror_spin()
+        self.ifg_end_pos = self._mirror_spin()
         self.num_scans = self._int_spin(1, 100000)
-        self.restart_ifg_start_pos = self._float_spin(-100000.0, 100000.0)
-        self.restart_ifg_end_pos = self._float_spin(-100000.0, 100000.0)
+        self.restart_ifg_start_pos = self._mirror_spin()
+        self.restart_ifg_end_pos = self._mirror_spin()
 
-        form.addRow("IFG start position", self.ifg_start_pos)
-        form.addRow("IFG end position", self.ifg_end_pos)
-        form.addRow("Number of steps", self.num_scans)
-        form.addRow("Restart IFG from", self.restart_ifg_start_pos)
-        form.addRow("Restart IFG end", self.restart_ifg_end_pos)
+        self.sequence_name = QLineEdit()
+        self.sequence_name.setObjectName("sequenceName")
+        self.sequence_name.setPlaceholderText("Sequence name")
+        self.sequence_name.setToolTip("Name of the step-scan sequence")
+        self.sequence_name.setClearButtonEnabled(True)
 
+        form.addRow("Name", self.sequence_name)
+        form.addRow("IFG start position", self._unit_widget(self.ifg_start_pos, "um"))
+        form.addRow("IFG end position", self._unit_widget(self.ifg_end_pos, "um"))
+        form.addRow("Number of steps", self._unit_widget(self.num_scans, "steps"))
+        form.addRow("Restart IFG from", self._unit_widget(self.restart_ifg_start_pos, "um"))
+        form.addRow("Restart IFG end", self._unit_widget(self.restart_ifg_end_pos, "um"))
         return group
+
+    def _build_sequence_info_group(self):
+        """What the step-scan fields give: positions, spectral resolution and
+        bandwidth, and the estimated measurement time."""
+        group = QGroupBox("Sequence info")
+        group.setObjectName("sequenceInfo")
+        form = QFormLayout(group)
+        form.setVerticalSpacing(6)
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+
+        def value(tooltip):
+            label = QLabel()
+            label.setObjectName("sequenceInfoValue")
+            label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            label.setToolTip(tooltip)
+            return label
+
+        self.info_positions = value(
+            "Mirror positions on the interferogram grid, plus one drift reference image first"
+        )
+        self.info_step = value("Mirror step between the positions")
+        self.info_resolution = value("1 / (2 \u00d7 |IFG start position \u2212 IFG end position|)")
+        self.info_bandwidth = value("1 / (2 \u00d7 step) / 2")
+        self.info_image = value("Image settings of the sequence: those of the drift reference area")
+        self.info_duration = value(
+            "Pixels \u00d7 integration time of every image, plus the purge delay. "
+            "Scanner overhead is not included."
+        )
+        self.info_message = QLabel()
+        self.info_message.setObjectName("sequenceInfoMessage")
+        self.info_message.setWordWrap(True)
+
+        form.addRow("Positions", self.info_positions)
+        form.addRow("Step", self.info_step)
+        form.addRow("Resolution", self.info_resolution)
+        form.addRow("Bandwidth", self.info_bandwidth)
+        form.addRow("Image", self.info_image)
+        form.addRow("Estimated time", self.info_duration)
+        form.addRow(self.info_message)
+        self._update_sequence_info()
+        return group
+
+    def step_scan_positions(self):
+        """Mirror positions and step of the step-scan sequence from the
+        fields (ValueError if they do not form a sequence)."""
+        return step_scan_positions(
+            self.ifg_start_pos.value(),
+            self.ifg_end_pos.value(),
+            self.num_scans.value(),
+            self.restart_ifg_start_pos.value(),
+            self.restart_ifg_end_pos.value(),
+        )
+
+    @property
+    def reference_area_parameters(self):
+        return self._reference_area_parameters
+
+    @reference_area_parameters.setter
+    def reference_area_parameters(self, parameters):
+        self._reference_area_parameters = parameters
+        self._update_sequence_info()
+
+    def sequence_info(self):
+        """The step-scan sequence the fields give, as a dict: positions, step
+        (um), resolution and bandwidth (cm^-1), images, image parameters and
+        estimated seconds. ValueError if the fields give no sequence. The
+        image parameters and seconds are None without a drift reference area."""
+        positions, step = self.step_scan_positions()
+        images = len(positions) + 1
+        try:
+            parameters = self.step_scan_image_parameters()
+        except NoReferenceAreaError:
+            parameters = None
+        return {
+            "positions": positions,
+            "step": step,
+            "resolution": spectral_resolution(self.ifg_start_pos.value(), self.ifg_end_pos.value()),
+            "bandwidth": spectral_bandwidth(step),
+            "images": images,
+            "parameters": parameters,
+            "seconds": None if parameters is None else estimated_duration(
+                images, parameters.pixel_area_x, parameters.pixel_area_y,
+                parameters.integration_time, parameters.purge_delay,
+            ),
+        }
+
+    def _update_sequence_info(self, *_):
+        if not hasattr(self, "info_duration") or not hasattr(self, "step_scan_parameters"):
+            return
+        values = (
+            self.info_positions, self.info_step, self.info_resolution,
+            self.info_bandwidth, self.info_image, self.info_duration,
+        )
+        try:
+            info = self.sequence_info()
+        except ValueError as error:
+            for label in values:
+                label.setText("\u2014")
+            self.info_message.setText(str(error))
+            self.info_message.show()
+            return
+        positions = info["positions"]
+        parameters = info["parameters"]
+        self.info_positions.setText(
+            f"{len(positions)} + 1 reference \u00b7 {positions[0]:.3f} \u2192 {positions[-1]:.3f} um"
+        )
+        self.info_step.setText(f"{abs(info['step']):.4f} um")
+        self.info_resolution.setText(f"{info['resolution']:.2f} cm\u207b\u00b9")
+        self.info_bandwidth.setText(f"{info['bandwidth']:.0f} cm\u207b\u00b9")
+        if parameters is None:
+            self.info_image.setText("No drift reference area")
+            self.info_duration.setText("\u2014")
+            self.info_message.setText("Select a drift reference area in the Overview Map tab.")
+            self.info_message.show()
+            return
+        self.info_message.hide()
+        self.info_image.setText(
+            f"{parameters.pixel_area_x} \u00d7 {parameters.pixel_area_y} px \u00b7 "
+            f"{parameters.integration_time:g} ms \u00b7 {parameters.rotation:g}\u00b0"
+        )
+        self.info_duration.setText(format_hms(info["seconds"]))
 
     def _build_rapid_scan_group(self):
         group = QGroupBox("Rapid scan parameters")
         form = QFormLayout(group)
         form.setVerticalSpacing(4)
 
-        self.rapid_interferometer_center = self._float_spin(0.0, 800.0, decimals=2)
+        # The interferogram runs from center - distance / 2 to center +
+        # distance / 2, within the mirror travel: the distance is shortened
+        # to fit the center, and the center is never moved
+        # (_limit_rapid_distance).
+        self.rapid_interferometer_center = self._mirror_spin(decimals=2)
         self.rapid_interferometer_center.setFixedWidth(int(INPUT_WIDTH * 0.8))
         self.rapid_interferometer_center.setSingleStep(0.01)
-        self.rapid_interferometer_center.setValue(600.00)
+        self.rapid_interferometer_center.setValue(400.00)
 
-        self.rapid_interferometer_distance = self._float_spin(0.0, 1024.0, decimals=2)
+        self.rapid_interferometer_distance = self._float_spin(
+            0.0, MIRROR_POSITION_MAX - MIRROR_POSITION_MIN, decimals=2
+        )
         self.rapid_interferometer_distance.setFixedWidth(int(INPUT_WIDTH * 0.8))
         self.rapid_interferometer_distance.setSingleStep(0.01)
         self.rapid_interferometer_distance.setValue(800.00)
+        self.rapid_interferometer_center.valueChanged.connect(self._rapid_center_edited)
+        self.rapid_interferometer_distance.valueChanged.connect(self._rapid_distance_edited)
+        self.rapid_interferometer_range = QLabel()
+        self.rapid_interferometer_range.setObjectName("rapidInterferometerRange")
+        self.rapid_interferometer_range.setToolTip(
+            "Mirror positions of the interferogram: center \u2213 distance / 2, "
+            f"within {MIRROR_POSITION_MIN:g}\u2013{MIRROR_POSITION_MAX:g} um"
+        )
+        self._update_rapid_range()
 
         self.rapid_spectral_resolution = self._float_spin(0.001, 100000.0, decimals=3)
         self.rapid_spectral_resolution.setFixedWidth(int(INPUT_WIDTH * 0.8))
@@ -1911,6 +3704,7 @@ class ParameterPanel(QWidget):
             "Interferometer Distance",
             self._unit_widget(self.rapid_interferometer_distance, "um"),
         )
+        form.addRow("Mirror range", self.rapid_interferometer_range)
         form.addRow(
             "Spectral Resolution",
             self._unit_widget(self.rapid_spectral_resolution, "cm^-1"),
@@ -1927,7 +3721,69 @@ class ParameterPanel(QWidget):
         self.rapid_drift_enabled = QCheckBox("")
         form.addRow("Drift correction", self.rapid_drift_enabled)
 
+        self.rapid_point_time_label = self._info_label(
+            "Estimated time of one spectrum: spectral pixels \u00d7 averaging \u00d7 "
+            "integration time per pixel.\nScanner and interferometer overhead is not included."
+        )
+        self.rapid_total_time_label = self._info_label(
+            "Estimated time of all measurement points: their number \u00d7 the time per point"
+        )
+        form.addRow("", self._info_block(self.rapid_point_time_label, self.rapid_total_time_label))
+        for control in (
+            self.rapid_pixels_spectral_bandwidth, self.rapid_averaging, self.rapid_integration_time,
+        ):
+            control.valueChanged.connect(self._update_rapid_time)
+        self._update_rapid_time()
+
         return group
+
+    def _update_rapid_time(self, *_):
+        """Estimated time of one rapid-scan spectrum and of all points."""
+        per_point = rapid_point_seconds(
+            self.rapid_pixels_spectral_bandwidth.value(), self.rapid_averaging.value(),
+            self.rapid_integration_time.value(),
+        )
+        self.rapid_point_time_label.setText(f"Time per point \u2248 {format_hms(per_point)}")
+        count = len(getattr(self, "_rapid_points", ()))
+        if count:
+            points = f"{count} point{'' if count == 1 else 's'}"
+            self.rapid_total_time_label.setText(
+                f"Measurement time ({points}) \u2248 {format_hms(count * per_point)}"
+            )
+        else:
+            self.rapid_total_time_label.setText("Measurement time \u2014 no points")
+
+    def _rapid_center_edited(self, _center):
+        """A new center keeps its value: the distance shrinks, if needed, so
+        that the range stays within the mirror travel."""
+        self._limit_rapid_distance()
+
+    def _rapid_distance_edited(self, _distance):
+        """The center never moves for a new distance: a distance too long
+        for the center becomes the longest that fits."""
+        self._limit_rapid_distance()
+
+    def _limit_rapid_distance(self):
+        """Shorten the distance to the longest whose range, center -/+
+        distance / 2, stays within the mirror travel."""
+        center = self.rapid_interferometer_center.value()
+        longest = 2.0 * min(center - MIRROR_POSITION_MIN, MIRROR_POSITION_MAX - center)
+        if self.rapid_interferometer_distance.value() > longest:
+            # Emits valueChanged again, with a distance that fits.
+            self.rapid_interferometer_distance.setValue(longest)
+        self._update_rapid_range()
+
+    def rapid_interferometer_range_values(self):
+        """(low, high) mirror positions (um) of the rapid-scan interferogram."""
+        return interferometer_range(
+            self.rapid_interferometer_center.value(), self.rapid_interferometer_distance.value()
+        )
+
+    def _update_rapid_range(self):
+        if not hasattr(self, "rapid_interferometer_range"):
+            return
+        low, high = self.rapid_interferometer_range_values()
+        self.rapid_interferometer_range.setText(f"{low:.2f} \u2013 {high:.2f} um")
 
     def _build_rapid_drift_group(self):
         group = QGroupBox("Drift correction parameters")
@@ -1942,27 +3798,72 @@ class ParameterPanel(QWidget):
             "Repeats per point",
             self._unit_widget(self.number_of_repeats, "repeats"),
         )
+
+        self.reference_after_points = self._int_spin(1, 1000000)
+        self.reference_after_points.setFixedWidth(int(INPUT_WIDTH * 0.8))
+        self.reference_after_points.setValue(1)
+        self.reference_after_points.setToolTip(
+            "Measure the drift reference after this many measurement points"
+        )
+        form.addRow(
+            "Reference after",
+            self._unit_widget(self.reference_after_points, "points"),
+        )
+        # Overall drift after each new drift reference of the rapid scan.
+        self.rapid_drift = DriftPlot("Drift reference", self._theme_colors)
+        self.rapid_drift.setObjectName("rapidDrift")
+        self.rapid_drift.setToolTip(
+            "Overall drift since the first drift reference of the rapid scan:\n"
+            "the drift correction applied to the points after each reference"
+        )
+        self.rapid_drift_plot = self.rapid_drift.plot
+        self.rapid_drift_curves = self.rapid_drift.curves
+        form.addRow(self.rapid_drift)
         return group
 
     def _build_rapid_points_group(self):
         group = QGroupBox("Measurement points")
         layout = QVBoxLayout(group)
         self._rapid_points = []
-        self.rapid_points_list = QListWidget()
+        self._rapid_point_groups = []
+        self._rapid_point_texts = []
+        self._rapid_point_items = []
+        self._linescan_items = {}
+        self._linescan_expanded = {}
+        # A tree: single points are top-level rows; the points cast by a line
+        # sit under its collapsible Linescan row. Point rows are numbered in
+        # point order (positions in ImagePreview.overlay_points()).
+        self._rebuild_rapid_points = False
+        self.rapid_points_list = RapidPointTree()
         self.rapid_points_list.setObjectName("rapidPointsList")
-        self.rapid_points_list.setFixedHeight(230)
+        self.rapid_points_list.rows_moved.connect(self._rapid_point_rows_moved)
+        self.rapid_points_list.setHeaderHidden(True)
+        self.rapid_points_list.setColumnCount(1)
+        self.rapid_points_list.setRootIsDecorated(False)
+        self.rapid_points_list.setIndentation(16)
+        self.rapid_points_list.setExpandsOnDoubleClick(False)
+        self.rapid_points_list.setFixedHeight(RAPID_POINTS_DEFAULT_HEIGHT)
         self.rapid_points_list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.rapid_points_list.setToolTip(
-            "Points cast by the image overlays.\n"
-            "Select points (Shift/Ctrl/Cmd-click for several) and press Delete to remove them."
+            "Points cast by the image overlays; the points of a line are grouped as a linescan,\n"
+            "those of a rectangle or ellipse as an areascan.\n"
+            "Drag points and scans to change the measurement order.\n"
+            "Select points or scans (Shift/Ctrl/Cmd-click for several) and press Delete to remove them."
         )
         self.rapid_points_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.rapid_points_list.itemSelectionChanged.connect(self._rapid_points_selection_changed)
+        self.rapid_points_list.itemExpanded.connect(lambda item: self._linescan_expansion_changed(item, True))
+        self.rapid_points_list.itemCollapsed.connect(lambda item: self._linescan_expansion_changed(item, False))
         for key in (QKeySequence.Delete, QKeySequence(Qt.Key_Backspace)):
             shortcut = QShortcut(key, self.rapid_points_list)
             shortcut.setContext(Qt.WidgetShortcut)
             shortcut.activated.connect(self.delete_selected_rapid_points)
         layout.addWidget(self.rapid_points_list)
+        # The list is as tall as the user drags it: more rows without scrolling.
+        self.rapid_points_grip = VerticalResizeGrip(
+            self.rapid_points_list, RAPID_POINTS_MIN_HEIGHT, RAPID_POINTS_MAX_HEIGHT
+        )
+        layout.addWidget(self.rapid_points_grip)
 
         controls = QHBoxLayout()
         self.rapid_points_count = QLabel("0 points")
@@ -1970,58 +3871,229 @@ class ParameterPanel(QWidget):
         self.rapid_points_delete_button.setToolTip("Remove the selected points from the measurement")
         self.rapid_points_delete_button.setEnabled(False)
         self.rapid_points_delete_button.clicked.connect(self.delete_selected_rapid_points)
+        self.rapid_points_add_reference_button = QPushButton("Add to references")
+        self.rapid_points_add_reference_button.setToolTip(
+            "Add the spectra of the selected points to the reference spectra list"
+        )
+        self.rapid_points_add_reference_button.setEnabled(False)
+        self.rapid_points_add_reference_button.clicked.connect(
+            lambda: self.rapid_points_add_reference_requested.emit(self.selected_rapid_point_indices())
+        )
         controls.addWidget(self.rapid_points_count)
         controls.addStretch(1)
+        controls.addWidget(self.rapid_points_add_reference_button)
         controls.addWidget(self.rapid_points_delete_button)
         layout.addLayout(controls)
         return group
 
     def set_rapid_points(self, points):
-        """Show the cast points; each entry is (x, y) or (x, y, name)."""
+        """Show the cast points; each entry is (x, y), (x, y, name) or
+        (x, y, name, linescan, typed text) with linescan as in
+        ImagePreview.point_groups and the typed text as in point_name_texts."""
         records = [
             (float(point[0]), float(point[1]), point[2] if len(point) > 2 else "")
             for point in points
         ]
-        previous_count = len(self._rapid_points)
+        groups = [point[3] if len(point) > 3 else None for point in points]
+        self._rapid_point_texts = [point[4] if len(point) > 4 else None for point in points]
+        keys = [group and group["key"] for group in groups]
+        same_rows = (
+            keys == [group and group["key"] for group in self._rapid_point_groups]
+            and not self._rebuild_rapid_points
+        )
+        self._rebuild_rapid_points = False
         self._rapid_points = records
-        if len(records) == previous_count:
+        self._rapid_point_groups = groups
+        if same_rows:
             # Same rows (moved overlay, renamed point): update in place so the
-            # selection and a name being typed are kept.
+            # selection, the open linescans and a name being typed are kept.
             for row, (x, y, name) in enumerate(records):
-                self.rapid_point_widget(row).set_point(row + 1, x, y, name)
+                self.rapid_point_widget(row).set_point(row + 1, x, y, *self._rapid_point_label(row))
+            for group in groups:
+                if group is not None:
+                    self._linescan_widget(group["key"]).set_group(group)
         else:
-            self.rapid_points_list.clear()
-            for row, (x, y, name) in enumerate(records):
-                self._add_rapid_point_row(row, x, y, name)
+            self._rebuild_rapid_point_rows()
         count = len(records)
-        self.rapid_points_count.setText(f"{count} point{'' if count == 1 else 's'}")
+        text = f"{count} point{'' if count == 1 else 's'}"
+        for kind, word in ScanGroupItem.KIND_WORDS.items():
+            groups = sum(1 for widget in self._scan_group_widgets() if widget.kind == kind)
+            if groups:
+                text += f" \u00b7 {groups} {word}{'' if groups == 1 else 's'}"
+        self.rapid_points_count.setText(text)
+        self._update_rapid_time()
 
-    def _add_rapid_point_row(self, row, x, y, name):
-        item = QListWidgetItem()
-        widget = RapidPointItem(row + 1, x, y, name)
+    def _rapid_point_label(self, row):
+        """(field text, prefix) of a point row: the typed text after P<number>,
+        or a linescan point's whole name without a prefix."""
+        text = self._rapid_point_texts[row] if row < len(self._rapid_point_texts) else None
+        if text is None:
+            return self._rapid_points[row][2], ""
+        return text, f"P{row + 1}"
+
+    def _rebuild_rapid_point_rows(self):
+        tree = self.rapid_points_list
+        tree.clear()
+        self._rapid_point_items = []
+        self._linescan_items = {}
+        for row, ((x, y, name), group) in enumerate(zip(self._rapid_points, self._rapid_point_groups)):
+            parent = None
+            if group is not None:
+                parent = self._linescan_items.get(group["key"])
+                if parent is None:
+                    parent = self._add_linescan_row(group)
+            self._add_rapid_point_row(row, x, y, name, parent)
+        # Forget the open state of linescans that are gone.
+        self._linescan_expanded = {
+            key: expanded for key, expanded in self._linescan_expanded.items()
+            if key in self._linescan_items
+        }
+
+    def _add_linescan_row(self, group):
+        tree = self.rapid_points_list
+        item = QTreeWidgetItem()
+        item.setData(0, Qt.UserRole, None)
+        # Draggable, but nothing is dropped into it.
+        item.setFlags((item.flags() | Qt.ItemIsDragEnabled) & ~Qt.ItemIsDropEnabled)
+        widget = ScanGroupItem(group)
+        widget.toggled.connect(lambda item=item: item.setExpanded(not item.isExpanded()))
+        widget.name_edited.connect(
+            lambda text, key=group["key"]: self.linescan_renamed.emit(key, text)
+        )
+        widget.delete_clicked.connect(
+            lambda item=item: self.rapid_points_delete_requested.emit(self._linescan_point_indices(item))
+        )
+        tree.addTopLevelItem(item)
+        tree.setItemWidget(item, 0, widget)
+        item.setSizeHint(0, widget.sizeHint())
+        self._linescan_items[group["key"]] = item
+        expanded = self._linescan_expanded.get(group["key"], False)
+        item.setExpanded(expanded)
+        widget.set_expanded(expanded)
+        return item
+
+    def _add_rapid_point_row(self, row, x, y, name, parent=None):
+        item = QTreeWidgetItem()
+        item.setData(0, Qt.UserRole, row)
+        # Single points can be dragged; a linescan's points stay in place.
+        flags = item.flags() & ~Qt.ItemIsDropEnabled
+        item.setFlags(flags | Qt.ItemIsDragEnabled if parent is None else flags & ~Qt.ItemIsDragEnabled)
+        text, prefix = self._rapid_point_label(row)
+        widget = RapidPointItem(row + 1, x, y, text, prefix=prefix)
+        if parent is not None:
+            word = ScanGroupItem.KIND_WORDS[self._rapid_point_groups[row]["kind"]]
+            widget.set_name_editable(False, f"Named after its {word}; rename the {word} to change it")
         widget.name_edited.connect(lambda text, item=item: self._rapid_point_name_edited(item, text))
         widget.delete_clicked.connect(
-            lambda item=item: self.rapid_points_delete_requested.emit([self.rapid_points_list.row(item)])
+            lambda item=item: self.rapid_points_delete_requested.emit([item.data(0, Qt.UserRole)])
         )
-        item.setSizeHint(widget.sizeHint())
-        self.rapid_points_list.addItem(item)
-        self.rapid_points_list.setItemWidget(item, widget)
+        if parent is None:
+            self.rapid_points_list.addTopLevelItem(item)
+        else:
+            parent.addChild(item)
+        self.rapid_points_list.setItemWidget(item, 0, widget)
+        item.setSizeHint(0, widget.sizeHint())
+        self._rapid_point_items.append(item)
+
+    def _rapid_point_rows_moved(self, order):
+        """The top-level rows were dragged into `order`: the points are put in
+        that order and the list, rebuilt from them, is numbered anew."""
+        self._rebuild_rapid_points = True
+        self.rapid_points_reordered.emit(order)
+
+    def move_rapid_point_rows(self, rows, target):
+        """Move top-level rows (single points, linescans) before row `target`."""
+        self.rapid_points_list.move_rows(rows, target)
+
+    def _linescan_widget(self, key):
+        item = self._linescan_items[key]
+        return self.rapid_points_list.itemWidget(item, 0)
+
+    def _linescan_point_indices(self, item):
+        return [item.child(i).data(0, Qt.UserRole) for i in range(item.childCount())]
+
+    def _linescan_expansion_changed(self, item, expanded):
+        for key, known in self._linescan_items.items():
+            if known is item:
+                self._linescan_expanded[key] = expanded
+                self.rapid_points_list.itemWidget(item, 0).set_expanded(expanded)
+                return
+
+    def _scan_group_widgets(self):
+        return [self.rapid_points_list.itemWidget(item, 0) for item in self._linescan_items.values()]
+
+    def _scan_group_items(self, kind):
+        return [
+            item for item in self._linescan_items.values()
+            if self.rapid_points_list.itemWidget(item, 0).kind == kind
+        ]
+
+    def linescan_widgets(self):
+        """Header widgets of the listed linescans, in list order."""
+        return [self.rapid_points_list.itemWidget(item, 0) for item in self._scan_group_items("line")]
+
+    def areascan_widgets(self):
+        """Header widgets of the listed areascans, in list order."""
+        return [self.rapid_points_list.itemWidget(item, 0) for item in self._scan_group_items("area")]
+
+    def linescan_item(self, number):
+        """Tree row of Linescan `number` (1, 2, ... in list order)."""
+        return self._scan_group_items("line")[number - 1]
+
+    def areascan_item(self, number):
+        """Tree row of Areascan `number` (1, 2, ... in list order)."""
+        return self._scan_group_items("area")[number - 1]
+
+    def set_linescan_expanded(self, number, expanded):
+        self.linescan_item(number).setExpanded(expanded)
 
     def _rapid_point_name_edited(self, item, text):
-        row = self.rapid_points_list.row(item)
-        if 0 <= row < len(self._rapid_points):
+        row = item.data(0, Qt.UserRole)
+        if row is not None and 0 <= row < len(self._rapid_points):
             x, y, _ = self._rapid_points[row]
-            self._rapid_points[row] = (x, y, text)
+            self._rapid_points[row] = (x, y, point_display_name(f"P{row + 1}", text))
+            if row < len(self._rapid_point_texts):
+                self._rapid_point_texts[row] = text
             self.rapid_point_renamed.emit(row, text)
 
+    def set_point_statuses(self, statuses):
+        """Show each point's measurement state (list in point order); a
+        linescan shows the state of its points together."""
+        for row, status in enumerate(statuses[: self.rapid_point_count()]):
+            self.rapid_point_widget(row).set_status(status)
+        for item in self._linescan_items.values():
+            self.rapid_points_list.itemWidget(item, 0).set_statuses([
+                self.rapid_point_widget(row).status for row in self._linescan_point_indices(item)
+            ])
+
+    def point_status(self, row):
+        return self.rapid_point_widget(row).status
+
+    def set_point_marker_colors(self, colors):
+        """Colour the numbers of the given points ({point: colour}); others are reset."""
+        for row in range(self.rapid_point_count()):
+            self.rapid_point_widget(row).set_marker_color(colors.get(row))
+
+    def rapid_point_count(self):
+        return len(self._rapid_point_items)
+
+    def rapid_point_item(self, row):
+        """Tree row of point `row` (its position in the point list)."""
+        return self._rapid_point_items[row]
+
     def rapid_point_widget(self, row):
-        return self.rapid_points_list.itemWidget(self.rapid_points_list.item(row))
+        return self.rapid_points_list.itemWidget(self._rapid_point_items[row], 0)
 
     def selected_rapid_point_indices(self):
-        return sorted(
-            self.rapid_points_list.row(item)
-            for item in self.rapid_points_list.selectedItems()
-        )
+        """Selected points; a selected linescan stands for all its points."""
+        indices = set()
+        for item in self.rapid_points_list.selectedItems():
+            row = item.data(0, Qt.UserRole)
+            if row is None:
+                indices.update(self._linescan_point_indices(item))
+            else:
+                indices.add(row)
+        return sorted(indices)
 
     def _rapid_points_selection_changed(self):
         indices = self.selected_rapid_point_indices()
@@ -2050,6 +4122,154 @@ class ParameterPanel(QWidget):
             for x, y, name in self._rapid_points
         ]
 
+    def _build_reference_spectra_group(self):
+        group = QGroupBox("Reference spectra")
+        layout = QVBoxLayout(group)
+        self._reference_spectra = []
+        self.reference_spectra_list = QListWidget()
+        self.reference_spectra_list.setObjectName("referenceSpectraList")
+        self.reference_spectra_list.setFixedHeight(150)
+        self.reference_spectra_list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.reference_spectra_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.reference_spectra_list.setToolTip(
+            "Reference spectra loaded from file.\n"
+            "Select one and press Apply to normalize the displayed spectra to it."
+        )
+        self.reference_spectra_list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.reference_spectra_list.itemSelectionChanged.connect(self._reference_selection_changed)
+        for key in (QKeySequence.Delete, QKeySequence(Qt.Key_Backspace)):
+            shortcut = QShortcut(key, self.reference_spectra_list)
+            shortcut.setContext(Qt.WidgetShortcut)
+            shortcut.activated.connect(self.delete_selected_reference_spectrum)
+        layout.addWidget(self.reference_spectra_list)
+
+        controls = QHBoxLayout()
+        self.reference_spectra_count = QLabel("0 spectra")
+        self.reference_load_button = QPushButton("Load")
+        self.reference_load_button.setToolTip("Load reference spectra from neaSNOM spectrum files")
+        self.reference_load_button.clicked.connect(self._load_reference_spectra_dialog)
+        self.reference_apply_button = QPushButton("Apply")
+        self.reference_apply_button.setObjectName("referenceApplyButton")
+        self.reference_apply_button.setCheckable(True)
+        self.reference_apply_button.setEnabled(False)
+        self.reference_apply_button.setToolTip(
+            "Normalize the displayed spectra to the selected reference spectrum"
+        )
+        self.reference_apply_button.toggled.connect(self.reference_spectrum_changed)
+        controls.addWidget(self.reference_spectra_count)
+        controls.addStretch(1)
+        controls.addWidget(self.reference_load_button)
+        controls.addWidget(self.reference_apply_button)
+        layout.addLayout(controls)
+        return group
+
+    def _load_reference_spectra_dialog(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Load reference spectra",
+            str(SIMULATED_SEQUENCE_FOLDER if SIMULATED_SEQUENCE_FOLDER.is_dir() else Path.home()),
+            "Spectrum files (*.txt);;All files (*)",
+        )
+        self.load_reference_spectra(paths)
+
+    def load_reference_spectra(self, paths):
+        """Read spectrum files and append them to the reference list; the last
+        one loaded is selected. Files that cannot be read are reported."""
+        records, errors = [], []
+        for path in paths:
+            try:
+                records.append(read_reference_spectrum(path))
+            except Exception as error:
+                errors.append(f"{Path(path).name}: {error}")
+        loaded = self.add_reference_spectra(records)
+        if errors:
+            QMessageBox.warning(
+                self, "Reference spectra", "Could not load:\n" + "\n".join(errors)
+            )
+        return loaded
+
+    def add_reference_spectra(self, records):
+        """Append reference records ({"name", "spectra", "source", "path"}) to
+        the list and select the last one added. Returns how many were added."""
+        for record in records:
+            record.setdefault("path", None)
+            record.setdefault("source", "")
+            self._reference_spectra.append(record)
+            self._add_reference_row(len(self._reference_spectra) - 1, record)
+        self._update_reference_count()
+        if records:
+            self.reference_spectra_list.setCurrentRow(len(self._reference_spectra) - 1)
+        return len(records)
+
+    def _add_reference_row(self, row, record):
+        item = QListWidgetItem()
+        widget = ReferenceSpectrumItem(row + 1, record["name"], record["source"])
+        widget.name_edited.connect(lambda text, item=item: self._reference_renamed(item, text))
+        widget.delete_clicked.connect(
+            lambda item=item: self.delete_reference_spectrum(self.reference_spectra_list.row(item))
+        )
+        item.setSizeHint(widget.sizeHint())
+        self.reference_spectra_list.addItem(item)
+        self.reference_spectra_list.setItemWidget(item, widget)
+
+    def _reference_renamed(self, item, text):
+        row = self.reference_spectra_list.row(item)
+        if 0 <= row < len(self._reference_spectra):
+            self._reference_spectra[row]["name"] = text
+
+    def _update_reference_count(self):
+        count = len(self._reference_spectra)
+        self.reference_spectra_count.setText(f"{count} spectr{'um' if count == 1 else 'a'}")
+
+    def reference_spectrum_paths(self):
+        """Files the reference spectra were loaded from (not those taken from points)."""
+        return [record["path"] for record in self._reference_spectra if record.get("path") is not None]
+
+    def reference_spectrum_widget(self, row):
+        return self.reference_spectra_list.itemWidget(self.reference_spectra_list.item(row))
+
+    def selected_reference_index(self):
+        rows = [self.reference_spectra_list.row(item) for item in self.reference_spectra_list.selectedItems()]
+        return rows[0] if rows else None
+
+    def selected_reference_spectrum(self):
+        """The selected reference record ({"name", "spectra", "path"}), or None."""
+        row = self.selected_reference_index()
+        return None if row is None else self._reference_spectra[row]
+
+    def active_reference_spectrum(self):
+        """The reference to normalize the displayed spectra to: the selected
+        one while Apply is on, otherwise None."""
+        if not self.reference_apply_button.isChecked():
+            return None
+        return self.selected_reference_spectrum()
+
+    def _reference_selection_changed(self):
+        selected = self.selected_reference_index() is not None
+        self.reference_apply_button.setEnabled(selected)
+        if not selected and self.reference_apply_button.isChecked():
+            # Unchecking emits reference_spectrum_changed itself.
+            self.reference_apply_button.setChecked(False)
+            return
+        if self.reference_apply_button.isChecked():
+            self.reference_spectrum_changed.emit()
+
+    def delete_selected_reference_spectrum(self):
+        row = self.selected_reference_index()
+        if row is not None:
+            self.delete_reference_spectrum(row)
+
+    def delete_reference_spectrum(self, row):
+        if not 0 <= row < len(self._reference_spectra):
+            return
+        del self._reference_spectra[row]
+        self.reference_spectra_list.takeItem(row)
+        for index, record in enumerate(self._reference_spectra):
+            self.reference_spectrum_widget(index).set_row(
+                index + 1, record["name"], record["source"]
+            )
+        self._update_reference_count()
+
     def _build_area_select_group(self):
         group = QGroupBox("Drift reference")
         form = QFormLayout(group)
@@ -2069,12 +4289,20 @@ class ParameterPanel(QWidget):
         self.drift_reference_position_y = self._float_spin(0.0, 100.0, decimals=4)
         self.drift_reference_scan_area_x = self._float_spin(0.0, 100.0, decimals=4)
         self.drift_reference_scan_area_y = self._float_spin(0.0, 100.0, decimals=4)
-        self.drift_reference_pixel_area_x = self._int_spin(0, 1000)
-        self.drift_reference_pixel_area_y = self._int_spin(0, 1000)
+        self.drift_reference_pixel_area_x = self._int_spin(0, MAX_PIXELS)
+        self.drift_reference_pixel_area_y = self._int_spin(0, MAX_PIXELS)
         self.drift_reference_integration_time = self._integration_time_combo()
         self.drift_reference_rotation = self._float_spin(0.0, 360.0, decimals=1)
-        self.drift_reference_mirror_position = self._float_spin(0.0, 800.0, decimals=2)
+        self.drift_reference_mirror_position = self._mirror_spin(decimals=2)
 
+        self.drift_reference_pixel_size_label = self._pixel_size_label(
+            self.drift_reference_scan_area_x, self.drift_reference_scan_area_y,
+            self.drift_reference_pixel_area_x, self.drift_reference_pixel_area_y,
+        )
+        self.drift_reference_scan_time_label = self._scan_time_label(
+            self.drift_reference_pixel_area_x, self.drift_reference_pixel_area_y,
+            self.drift_reference_integration_time,
+        )
         self.reference_position_fields = self._pair_widget(
             self.drift_reference_position_x, self.drift_reference_position_y, "um",
             lockable=False,
@@ -2099,6 +4327,15 @@ class ParameterPanel(QWidget):
         for label, field in fields:
             form.addRow(label, field)
 
+        self.drift_reference_scan_speed_label = self._scan_speed_label(
+            self.drift_reference_scan_area_x, self.drift_reference_pixel_area_x,
+            self.drift_reference_integration_time,
+        )
+        form.addRow("", self._info_block(
+            self.drift_reference_pixel_size_label, self.drift_reference_scan_speed_label,
+            self.drift_reference_scan_time_label,
+        ))
+
         self.reference_start_button = QPushButton("Start")
         form.addRow(self.reference_start_button)
 
@@ -2115,6 +4352,10 @@ class ParameterPanel(QWidget):
         )
 
         return int_time
+
+    def _mirror_spin(self, decimals=3):
+        """A mirror position (um), limited to the mirror travel."""
+        return self._float_spin(MIRROR_POSITION_MIN, MIRROR_POSITION_MAX, decimals=decimals)
 
     def _float_spin(self, minimum, maximum, decimals=3):
         spin = QDoubleSpinBox()
@@ -2223,6 +4464,82 @@ class ParameterPanel(QWidget):
         if locked:
             self._sync_pair_value(first, second, lock_button, area)
 
+    @staticmethod
+    def _info_block(*lines):
+        """Lines of information, one below the other, below all the fields
+        of a group."""
+        widget = QWidget()
+        widget.setObjectName("fieldInfoBlock")
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(0, 4, 0, 4)
+        layout.setSpacing(2)
+        for line in lines:
+            layout.addWidget(line)
+        return widget
+
+    @staticmethod
+    def _info_label(tooltip):
+        label = QLabel()
+        label.setObjectName("fieldInfo")
+        label.setToolTip(tooltip)
+        return label
+
+    def _pixel_size_label(self, area_x, area_y, pixels_x, pixels_y):
+        """A label with the pixel size along x and y (scan area / pixels),
+        following the four controls."""
+        label = self._info_label("Size of one pixel along x and y: scan area / pixel area")
+
+        def update(*_):
+            label.setText("Pixel size " + format_pixel_size(
+                area_x.value(), pixels_x.value(), area_y.value(), pixels_y.value()
+            ))
+
+        for control in (area_x, area_y, pixels_x, pixels_y):
+            control.valueChanged.connect(update)
+        label.refresh = update
+        update()
+        return label
+
+    def _scan_speed_label(self, area_x, pixels_x, integration_time):
+        """A label with the scan speed along x: x size / (pixels along x x
+        integration time per pixel), following the three controls."""
+        label = self._info_label(
+            "Speed of the tip along a scan line: x size / (x pixels \u00d7 integration time)"
+        )
+
+        def update(*_):
+            label.setText("Scan speed " + scan_speed_text(
+                area_x.value(), pixels_x.value(), _combo_milliseconds(integration_time)
+            ))
+
+        for control in (area_x, pixels_x):
+            control.valueChanged.connect(update)
+        integration_time.currentTextChanged.connect(update)
+        label.refresh = update
+        update()
+        return label
+
+    def _scan_time_label(self, pixels_x, pixels_y, integration_time):
+        """A label with the estimated time of one scan: pixels x integration
+        time per pixel, following the three controls."""
+        label = self._info_label(
+            "Estimated time of the scan: pixel area \u00d7 integration time per pixel.\n"
+            "Scanner overhead (line turnarounds, moving to the start) is not included."
+        )
+
+        def update(*_):
+            milliseconds = _combo_milliseconds(integration_time)
+            seconds = estimated_duration(1, pixels_x.value(), pixels_y.value(), milliseconds)
+            # Rounded first, so that 980.0000000001 s is not shown as 0:16:21.
+            label.setText(f"Scan time \u2248 {format_hms(round(seconds, 6))}")
+
+        for control in (pixels_x, pixels_y):
+            control.valueChanged.connect(update)
+        integration_time.currentTextChanged.connect(update)
+        label.refresh = update
+        update()
+        return label
+
     def _pair_widget(self, first, second, unit, adjuster=True, lock_button=None, area_spins=None, lockable=True):
         widget = QWidget()
         layout = QHBoxLayout(widget)
@@ -2312,6 +4629,7 @@ class ParameterPanel(QWidget):
         self.num_scans.setValue(step.num_scans)
         self.restart_ifg_start_pos.setValue(step.restart_ifg_start_pos)
         self.restart_ifg_end_pos.setValue(step.restart_ifg_end_pos)
+        self.sequence_name.setText(step.name)
         self.clear_reference_area()
         self._updating = False
 
@@ -2330,6 +4648,9 @@ class ParameterPanel(QWidget):
                 control.setValue(-1)
             finally:
                 control.blockSignals(was_blocked)
+        # Its fields changed without signals.
+        self.drift_reference_pixel_size_label.refresh()
+        self.drift_reference_scan_speed_label.refresh()
 
     def _connect_signals(self):
         overview = self.overview_map_parameters
@@ -2360,6 +4681,7 @@ class ParameterPanel(QWidget):
             (self.num_scans, step, "num_scans", True),
             (self.restart_ifg_start_pos, step, "restart_ifg_start_pos", True),
             (self.restart_ifg_end_pos, step, "restart_ifg_end_pos", True),
+            (self.sequence_name, step, "name", True),
         ]
 
         for control, parameters, name, update_preview in controls:
@@ -2373,11 +4695,17 @@ class ParameterPanel(QWidget):
                     lambda text, parameters=parameters, name=name, update_preview=update_preview:
                     self._parameter_changed(parameters, name, float(text), update_preview)
                 )
+            elif isinstance(control, QLineEdit):
+                control.textChanged.connect(
+                    lambda text, parameters=parameters, name=name, update_preview=update_preview:
+                    self._parameter_changed(parameters, name, text.strip(), update_preview)
+                )
 
     def _parameter_changed(self, parameters, name, value, update_preview):
         if self._updating:
             return
         setattr(parameters, name, value)
+        self._update_sequence_info()
         if update_preview:
             self._emit_parameters()
 
@@ -2411,8 +4739,40 @@ class ParameterPanel(QWidget):
             mirror_position=overview.mirror_position,
         )
 
+    def drift_reference_scan_parameters(self):
+        """A copy of the drift reference area's scan parameters (all of
+        them, its mirror position included). NoReferenceAreaError if no
+        reference area is selected or it has no size."""
+        reference = self.reference_area_parameters
+        if reference is None:
+            raise NoReferenceAreaError(NO_REFERENCE_AREA_MESSAGE)
+        if reference.scan_area_x <= 0 or reference.scan_area_y <= 0:
+            raise NoReferenceAreaError("The drift reference area must be larger than zero.")
+        return replace(reference)
+
+    def step_scan_image_parameters(self):
+        """Step-scan parameters whose image settings (scanner position, scan
+        area, pixels, integration time, rotation) are those of the drift
+        reference area, and only those: the overview scan parameters are not
+        used. NoReferenceAreaError if no reference area is selected."""
+        reference = self.drift_reference_scan_parameters()
+        return replace(
+            self.step_scan_parameters,
+            scanner_position_x=reference.scanner_position_x,
+            scanner_position_y=reference.scanner_position_y,
+            scan_area_x=reference.scan_area_x,
+            scan_area_y=reference.scan_area_y,
+            pixel_area_x=reference.pixel_area_x,
+            pixel_area_y=reference.pixel_area_y,
+            integration_time=reference.integration_time,
+            rotation=reference.rotation,
+        )
+
 
 class StepScanGui(QMainWindow):
+    # Tip state reported by the TipStateMonitor thread.
+    tip_state_changed = Signal(object)
+
     def __init__(self):
         super().__init__()
         self.setLocale(QLocale.c())
@@ -2440,15 +4800,55 @@ class StepScanGui(QMainWindow):
         self._disconnect_worker = None
         self._measurement_thread = None
         self._measurement_worker = None
+        self._tip_monitor = None
         self._measurement_label = "Measure Single"
         self._measurement_is_fourier = False
         self.spectrum_data = None
-        self._spectrum_channels_data = {}
+        self._spectrum_curves = []
         self._measurement_parameters = None
         self._image_channels = {}
         self.overlay_tool_buttons = {}
+        # Rapid scan (Rapid Scan tab): (overlay, index) of each point by its
+        # key, every spectrum measured at it, the point being measured.
+        self.simulated_rapid_point_ms = SIMULATED_RAPID_POINT_MS
+        self.rapid_scan_sequence = None
+        self.rapid_point_repeats = {}
+        self._rapid_sources = {}
+        self._rapid_measuring = None
+        # Offline acquisitions take simulated time and show their progress.
+        self.simulated_single_ms = SIMULATED_SINGLE_MS
+        self.simulated_overview_ms = SIMULATED_OVERVIEW_MS
+        self._simulation_busy = False
+        self._simulated_progress = None
+        self._simulated_finish = None
+        self._acquisition_timer = QTimer(self)
+        self._acquisition_timer.setSingleShot(True)
+        self._acquisition_timer.timeout.connect(self._finish_simulated_acquisition)
+        self._progress_timer = QTimer(self)
+        self._progress_timer.setInterval(SIMULATED_PROGRESS_TICK_MS)
+        self._progress_timer.timeout.connect(self._update_simulated_progress)
+        # Drift-corrected step-scan sequence (Step Scan tab): its worker runs in
+        # _measurement_thread, so other acquisitions wait for it.
+        self.simulated_step_scan_ms = SIMULATED_STEP_SCAN_MS
+        self.step_scan_sequence = None
+        self._step_scan_first_image = True
+        # The threaded sequence running in _measurement_thread: "step",
+        # "rapid" or None. Start Sequence stops it.
+        self._running_sequence = None
         self._build_menu()
         self._build_ui()
+
+    def closeEvent(self, event):
+        if self._running_sequence is not None and self._measurement_worker is not None:
+            # Cancel the running scan and depart before the window goes away.
+            self._measurement_worker.request_stop()
+            if self._measurement_thread is not None:
+                self._measurement_thread.wait(30000)
+        self._stop_tip_monitor()
+        for timer in (self._acquisition_timer, self._progress_timer):
+            timer.stop()
+        self._simulated_finish = None
+        super().closeEvent(event)
 
     def _build_menu(self):
         menu = self.menuBar().addMenu("Menu")
@@ -2499,9 +4899,21 @@ class StepScanGui(QMainWindow):
         self.image_preview.scan_region_selected.connect(self._reference_area_selected)
         self.image_preview.overlay_drawn.connect(self._overlay_drawn)
         self.image_preview.points_changed.connect(self.parameter_panel.set_rapid_points)
+        self.image_preview.point_statuses_changed.connect(self.parameter_panel.set_point_statuses)
+        self.image_preview.point_statuses_changed.connect(
+            lambda _statuses: self._update_add_reference_button(
+                self.parameter_panel.selected_rapid_point_indices()
+            )
+        )
         self.parameter_panel.rapid_points_delete_requested.connect(self.image_preview.delete_points)
         self.parameter_panel.rapid_points_selection_changed.connect(self.image_preview.set_highlighted_points)
+        self.parameter_panel.rapid_points_selection_changed.connect(self._plot_selected_point_spectra)
         self.parameter_panel.rapid_point_renamed.connect(self.image_preview.set_point_name)
+        self.parameter_panel.linescan_renamed.connect(self.image_preview.set_scan_name)
+        self.parameter_panel.rapid_points_reordered.connect(self.image_preview.reorder_points)
+        self.parameter_panel.reference_spectrum_changed.connect(self._reference_spectrum_changed)
+        self.parameter_panel.rapid_points_selection_changed.connect(self._update_add_reference_button)
+        self.parameter_panel.rapid_points_add_reference_requested.connect(self._add_point_spectra_to_references)
         self.image_preview.reference_area_deleted.connect(self.parameter_panel.clear_reference_area)
         self.image_preview.set_tip_marker_scale(0.5)
         for control in (
@@ -2529,6 +4941,8 @@ class StepScanGui(QMainWindow):
         self.spectrum_toolbar = self._build_spectrum_toolbar()
         self.colormap_popup = ColormapPopup(self)
         self.colormap_popup.colormap_changed.connect(self.image_preview.set_colormap)
+        self.image_preview.colormap_applied.connect(self.colormap_popup.show_colormap)
+        self.colormap_popup.show_colormap(self.image_preview.colormap_name)
         self.colormap_popup.range_changed.connect(self.image_preview.set_color_range)
         self.image_preview.color_range_changed.connect(self.colormap_popup.show_range)
 
@@ -2661,6 +5075,51 @@ class StepScanGui(QMainWindow):
         self.overlay_popup.apply_theme(self.theme_colors)
         self.overlay_popup.show_beside(self.overlay_menu_button)
 
+    def _show_spectrum_limits_popup(self):
+        if self.spectrum_plot is not None:
+            view = self.spectrum_plot.getViewBox()
+            view.updateAutoRange()  # Auto scaling is otherwise deferred to the next paint.
+            x_range, y_range = view.viewRange()
+            self.spectrum_limits_popup.show_view_range(x_range, y_range)
+        self.spectrum_limits_popup.apply_theme(self.theme_colors)
+        self.spectrum_limits_popup.show_beside(self.spectrum_limits_button)
+
+    def _show_spectrum_colors_popup(self):
+        self.spectrum_colors_popup.apply_theme(self.theme_colors)
+        self.spectrum_colors_popup.show_beside(self.spectrum_colors_button)
+
+    def _show_phase_rotation_popup(self):
+        self.phase_rotation_button.setChecked(self.phase_rotation_popup.is_enabled())
+        self.phase_rotation_popup.apply_theme(self.theme_colors)
+        self.phase_rotation_popup.show_beside(self.phase_rotation_button)
+
+    @Slot()
+    def _phase_rotation_changed(self):
+        popup = self.phase_rotation_popup
+        self.phase_rotation_button.setChecked(popup.is_enabled())
+        channel = self.spectrum_channel_selector.currentText()
+        if channel and self._spectrum_curves:
+            self._draw_spectrum_channel(channel)
+        if not popup.is_enabled():
+            self.status_field_4.setText("Phase rotation off")
+        elif RotatePhase is None:
+            self.status_field_4.setText("Phase rotation requires pySNOM")
+        elif channel and spectrum_datatype(channel) != DataTypes.Phase:
+            self.status_field_4.setText("Phase rotation applies to phase channels only")
+        else:
+            params = popup.parameters()
+            where = "constant" if params["constant_shift"] else f"at {params['wn_ref']:g} cm\u207b\u00b9"
+            self.status_field_4.setText(f"Phase rotated {params['degree']:g}\u00b0 {where}")
+
+    def _phase_rotation(self, channel):
+        """The RotatePhase to apply to `channel`, or None (off, not a phase channel)."""
+        popup = getattr(self, "phase_rotation_popup", None)
+        if popup is None or not popup.is_enabled() or RotatePhase is None:
+            return None
+        if spectrum_datatype(channel) != DataTypes.Phase:
+            return None
+        return RotatePhase(**popup.parameters())
+
     def _show_spectrum_channel_popup(self):
         self.spectrum_channel_popup.apply_theme(self.theme_colors)
         self.spectrum_channel_popup.show_beside(self.spectrum_channel_button)
@@ -2693,6 +5152,57 @@ class StepScanGui(QMainWindow):
         self.spectrum_channel_selector.setToolTip("Measure a spectrum to choose its channel")
         self.spectrum_channel_selector.currentTextChanged.connect(self._display_spectrum_channel)
         channel_layout.addRow("Channel", self.spectrum_channel_selector)
+
+        self.spectrum_limits_button = QToolButton()
+        self.spectrum_limits_button.setIcon(self._overlay_tool_icon("axis_limits"))
+        self.spectrum_limits_button.setIconSize(QPixmap(28, 28).size())
+        self.spectrum_limits_button.setToolTip("Axis limits")
+        self.spectrum_limits_button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self.spectrum_limits_button.setFixedSize(42, 42)
+        self.spectrum_limits_button.clicked.connect(self._show_spectrum_limits_popup)
+        layout.addWidget(self.spectrum_limits_button)
+
+        self._spectrum_limits = {"x": None, "y": None}
+        self.spectrum_limits_popup = AxisLimitsPopup(self)
+        self.spectrum_limits_popup.limits_changed.connect(self._set_spectrum_axis_limits)
+        self.spectrum_limits_popup.autoscale_y_requested.connect(self._autoscale_spectrum_y)
+        self.spectrum_limits_popup.autoscale_requested.connect(self._autoscale_spectrum)
+
+        self.spectrum_colors_button = QToolButton()
+        self.spectrum_colors_button.setIcon(self._overlay_tool_icon("spectrum_colors"))
+        self.spectrum_colors_button.setIconSize(QPixmap(28, 28).size())
+        self.spectrum_colors_button.setToolTip("Colors of spectra selected in the point list")
+        self.spectrum_colors_button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self.spectrum_colors_button.setFixedSize(42, 42)
+        self.spectrum_colors_button.clicked.connect(self._show_spectrum_colors_popup)
+        layout.addWidget(self.spectrum_colors_button)
+
+        self.spectrum_colors_popup = FloatingPanel(self, "spectrumColorsPopup")
+        colors_layout = QFormLayout(self.spectrum_colors_popup)
+        colors_layout.setContentsMargins(12, 12, 12, 12)
+        self.spectrum_colormap_selector = QComboBox()
+        self.spectrum_colormap_selector.addItems([SPECTRUM_DISTINCT_COLORS, *colormap_names()])
+        self.spectrum_colormap_selector.setMaxVisibleItems(15)
+        self.spectrum_colormap_selector.setMinimumWidth(150)
+        self.spectrum_colormap_selector.setToolTip(
+            "Distinct colors, or a colormap spread over the selected points in list order"
+        )
+        self.spectrum_colormap_selector.currentTextChanged.connect(self._spectrum_colormap_changed)
+        colors_layout.addRow("Colormap", self.spectrum_colormap_selector)
+
+        self.phase_rotation_button = QToolButton()
+        self.phase_rotation_button.setIcon(self._overlay_tool_icon("phase_rotation"))
+        self.phase_rotation_button.setIconSize(QPixmap(28, 28).size())
+        self.phase_rotation_button.setToolTip("Phase rotation (pySNOM RotatePhase)")
+        self.phase_rotation_button.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        self.phase_rotation_button.setFixedSize(42, 42)
+        # Shown pressed while the rotation is on; a click only opens the popup.
+        self.phase_rotation_button.setCheckable(True)
+        self.phase_rotation_button.clicked.connect(self._show_phase_rotation_popup)
+        layout.addWidget(self.phase_rotation_button)
+
+        self.phase_rotation_popup = PhaseRotationPopup(self)
+        self.phase_rotation_popup.changed.connect(self._phase_rotation_changed)
 
         layout.addStretch(1)
         return panel
@@ -2841,6 +5351,25 @@ class StepScanGui(QMainWindow):
         self.image_preview.set_overlay_editing_enabled(enabled)
         self.image_preview.set_active_tool(None)
         self._deactivate_overlay_tools()
+        self._refresh_acquisition_buttons()
+
+    def _set_acquisition_enabled(self, button, enabled):
+        """Measure Single / Start Sequence: `enabled` says whether no other
+        acquisition blocks the button; it is only usable on ACQUISITION_TABS."""
+        button.setProperty("acquisitionFree", bool(enabled))
+        self._refresh_acquisition_buttons()
+
+    def _refresh_acquisition_buttons(self):
+        if not hasattr(self, "get_image_button"):
+            return
+        on_tab = self.parameter_panel.active_tab_name() in ACQUISITION_TABS
+        for button in (self.get_image_button, self.start_sequence_button):
+            free = button.property("acquisitionFree")
+            free = True if free is None else bool(free)
+            # A running sequence can be stopped from any tab.
+            running = button is self.start_sequence_button and self._running_sequence is not None
+            button.setEnabled(free and (on_tab or running))
+            button.setToolTip("" if on_tab or running else ACQUISITION_TAB_TOOLTIP)
 
     def _toggle_theme(self):
         self.theme_name = "Light" if self.theme_name == "Dark" else "Dark"
@@ -2881,7 +5410,9 @@ class StepScanGui(QMainWindow):
 
         if hasattr(self, "get_image_button"):
             self.get_image_button.setIcon(self._material_icon("measure", color="#ffffff"))
-            self.start_sequence_button.setIcon(self._material_icon("play"))
+            self.start_sequence_button.setIcon(
+                self._material_icon("stop" if self._running_sequence is not None else "play")
+            )
 
         if hasattr(self, "overlay_tool_buttons"):
             for tool, button in self.overlay_tool_buttons.items():
@@ -2894,6 +5425,12 @@ class StepScanGui(QMainWindow):
             self.channel_button.setIcon(self._overlay_tool_icon("channel"))
         if hasattr(self, "spectrum_channel_button"):
             self.spectrum_channel_button.setIcon(self._overlay_tool_icon("channel"))
+        if hasattr(self, "spectrum_limits_button"):
+            self.spectrum_limits_button.setIcon(self._overlay_tool_icon("axis_limits"))
+        if hasattr(self, "spectrum_colors_button"):
+            self.spectrum_colors_button.setIcon(self._overlay_tool_icon("spectrum_colors"))
+        if hasattr(self, "phase_rotation_button"):
+            self.phase_rotation_button.setIcon(self._overlay_tool_icon("phase_rotation"))
         if hasattr(self, "overlay_menu_button"):
             self.overlay_menu_button.setIcon(self._overlay_tool_icon("tools"))
         if hasattr(self, "clear_overlays_button"):
@@ -2969,6 +5506,33 @@ class StepScanGui(QMainWindow):
             for offset, color in ((0, "#f97316"), (4, self.accent_color), (8, self.theme_colors["text"])):
                 painter.setBrush(QColor(color))
                 painter.drawRoundedRect(QRectF(5, 5 + offset, 16, 8), 2, 2)
+        elif tool == "spectrum_colors":
+            for offset, color in ((0, "#440154"), (5, "#21918c"), (10, "#fde725")):
+                painter.setPen(QPen(QColor(color), 2))
+                painter.drawPolyline([
+                    QPointF(4, 12 + offset), QPointF(9, 6 + offset),
+                    QPointF(15, 10 + offset), QPointF(20, 4 + offset), QPointF(24, 8 + offset),
+                ])
+        elif tool == "axis_limits":
+            painter.drawLine(QPointF(6, 4), QPointF(6, 22))
+            painter.drawLine(QPointF(6, 22), QPointF(24, 22))
+            painter.setPen(QPen(QColor(self.accent_color), 2))
+            painter.drawPolyline([QPointF(8, 18), QPointF(12, 10), QPointF(16, 15), QPointF(21, 7)])
+            painter.setPen(QPen(QColor("#f97316"), 1.5, Qt.DashLine))
+            painter.drawLine(QPointF(10, 5), QPointF(10, 21))
+            painter.drawLine(QPointF(22, 5), QPointF(22, 21))
+        elif tool == "phase_rotation":
+            # Circular arrow around a phase wave.
+            painter.drawArc(QRectF(4, 4, 20, 20), 60 * 16, 290 * 16)
+            painter.setBrush(QColor(self.theme_colors["text"]))
+            painter.setPen(Qt.NoPen)
+            painter.drawPolygon(QPolygonF([QPointF(19, 2.5), QPointF(23.5, 8.5), QPointF(16, 9)]))
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor(self.accent_color), 2))
+            painter.drawPolyline(QPolygonF([
+                QPointF(8, 14), QPointF(10, 10.5), QPointF(12.5, 10.5), QPointF(15.5, 17.5),
+                QPointF(18, 17.5), QPointF(20, 14),
+            ]))
         elif tool == "colormap":
             gradient = QLinearGradient(QPointF(5, 0), QPointF(23, 0))
             for position, color in ((0, "#440154"), (0.5, "#21918c"), (1, "#fde725")):
@@ -3058,6 +5622,9 @@ class StepScanGui(QMainWindow):
                 QPointF(s * 0.78, s * 0.50),
             ]
             painter.drawPolygon(QPolygonF(points))
+        elif icon == "stop":
+            painter.setBrush(QColor(color))
+            painter.drawRoundedRect(QRectF(s * 0.28, s * 0.28, s * 0.44, s * 0.44), 2, 2)
 
         painter.end()
         return QIcon(pixmap)
@@ -3067,6 +5634,10 @@ class StepScanGui(QMainWindow):
         self.setStatusBar(status_bar)
 
         self.connection_status = QLabel("Disconnected")
+        self.tip_status = QLabel()
+        self.tip_status.setToolTip(
+            "Tip state: in contact with the sample, approaching, or retracted (sample departed)"
+        )
         self.status_field_2 = QLabel("")
         self.status_field_3 = QLabel("")
         self.status_field_4 = QLabel("")
@@ -3074,6 +5645,7 @@ class StepScanGui(QMainWindow):
 
         fields = [
             self.connection_status,
+            self.tip_status,
             self.status_field_2,
             self.status_field_3,
             self.status_field_4,
@@ -3085,6 +5657,9 @@ class StepScanGui(QMainWindow):
             field.setFrameShadow(QFrame.Sunken)
             status_bar.addPermanentWidget(field)
         self.position_status.setMinimumWidth(210)
+        self.tip_state = None
+        self.tip_state_changed.connect(self._show_tip_state)
+        self._show_tip_state(None)
 
     def _build_action_bar(self):
         box = QWidget()
@@ -3123,10 +5698,63 @@ class StepScanGui(QMainWindow):
                 # Keep the units as written (cm⁻¹, a.u., rad) instead of
                 # rescaling them with SI prefixes such as kcm⁻¹.
                 self.spectrum_plot.getAxis(axis).enableAutoSIPrefix(False)
-            self.spectrum_plot.addLegend()
+            # Automatic y scaling fits the data inside the visible x range, so
+            # fixing x to a window rescales y to that window.
+            self.spectrum_plot.getViewBox().setAutoVisible(y=True)
             layout.addWidget(self.spectrum_plot)
             self._apply_spectrum_theme()
         return group
+
+    @Slot(str, object)
+    def _set_spectrum_axis_limits(self, axis, limits):
+        """Fix one spectrum axis at (low, high), or unlock it (None) without rescaling."""
+        self._spectrum_limits[axis] = None if limits is None else (float(limits[0]), float(limits[1]))
+        self._apply_spectrum_limits()
+
+    def _autoscale_spectrum(self):
+        """Fit both axes to the data (the popup has already unlocked them)."""
+        if self.spectrum_plot is None:
+            return
+        view = self.spectrum_plot.getViewBox()
+        view.enableAutoRange(axis=view.XYAxes, enable=True)
+        view.updateAutoRange()
+        self.spectrum_limits_popup.show_view_range(*view.viewRange())
+
+    def _autoscale_spectrum_y(self):
+        """Lock x at the displayed range and fit y to the data inside it."""
+        if self.spectrum_plot is None:
+            return
+        view = self.spectrum_plot.getViewBox()
+        view.updateAutoRange()
+        x_low, x_high = view.viewRange()[0]
+        popup = self.spectrum_limits_popup
+        popup.set_fixed_limits("x", (x_low, x_high))
+        popup.fixed_boxes["y"].setChecked(False)
+        self._set_spectrum_axis_limits("y", None)
+        view.enableAutoRange(axis=view.YAxis, enable=True)
+        view.updateAutoRange()
+        popup.show_view_range(*view.viewRange())
+
+    def _apply_spectrum_limits(self, rescale_unlocked=False):
+        """Hold fixed axes at their limits; unlocked axes keep their view
+        unless rescale_unlocked (new data) asks to fit them to the data."""
+        if self.spectrum_plot is None:
+            return
+        view = self.spectrum_plot.getViewBox()
+        x_limits, y_limits = self._spectrum_limits["x"], self._spectrum_limits["y"]
+        # A fixed axis ignores mouse zoom/pan so it stays where it was set.
+        view.setMouseEnabled(x=x_limits is None, y=y_limits is None)
+        for axis, limits, view_axis in (
+            ("x", x_limits, view.XAxis),
+            ("y", y_limits, view.YAxis),
+        ):
+            if limits is None:
+                if rescale_unlocked:
+                    view.enableAutoRange(axis=view_axis, enable=True)
+            elif axis == "x":
+                view.setXRange(*limits, padding=0)
+            else:
+                view.setYRange(*limits, padding=0)
 
     def _apply_spectrum_theme(self):
         if self.spectrum_plot is not None:
@@ -3134,9 +5762,11 @@ class StepScanGui(QMainWindow):
             for axis in ("bottom", "left"):
                 self.spectrum_plot.getAxis(axis).setPen(self.theme_colors["text"])
                 self.spectrum_plot.getAxis(axis).setTextPen(self.theme_colors["text"])
-            if getattr(self, "_spectrum_channels_data", None):
+            if getattr(self, "_spectrum_curves", None):
                 # Redraw so the curve picks up the new accent colour.
-                self._draw_spectrum_channel(self.spectrum_channel_selector.currentText())
+                self._draw_spectrum_channel(
+                    self.spectrum_channel_selector.currentText(), rescale_unlocked=False
+                )
 
     @staticmethod
     def _spectrum_channels(data):
@@ -3161,15 +5791,61 @@ class StepScanGui(QMainWindow):
         return (amplitudes or channels or [""])[0]
 
     def _plot_spectrum(self, result):
-        """Store a Fourier result, list its channels and plot the selected one."""
+        """Show a Fourier measurement result as the only spectrum."""
         data = result.get("spectra") or result.get("interferograms") or {}
         if not hasattr(data, "get"):
             data = {}
-        channels = self._spectrum_channels(data)
+        self.parameter_panel.set_point_marker_colors({})
+        self.image_preview.set_highlight_colors({})
+        self._plot_spectra([("", data, None)])
+
+    @Slot(list)
+    def _plot_selected_point_spectra(self, rows, rescale_unlocked=True):
+        """Overlay the recorded spectra of the points selected in the point list.
+
+        Points without a recorded spectrum are skipped; when none of the
+        selected points has one, the current plot is left as it is.
+        """
+        spectra = self.image_preview.point_spectra()
+        rows = [row for row in rows if 0 <= row < len(spectra) and spectra[row] is not None]
+        if not rows:
+            return
+        records = self.image_preview.overlay_point_records()
+        colors = self._point_curve_colors(len(rows))
+        self._plot_spectra([
+            (records[row][2] or f"Point {row + 1}", spectra[row], color)
+            for row, color in zip(rows, colors)
+        ], rescale_unlocked=rescale_unlocked)
+        self.parameter_panel.set_point_marker_colors(dict(zip(rows, colors)))
+        self.image_preview.set_highlight_colors(dict(zip(rows, colors)))
+        count = f"{len(rows)} point{'' if len(rows) == 1 else 's'}"
+        self.status_field_2.setText(f"Spectrum: {self.spectrum_channel_selector.currentText()} ({count})")
+
+    def _point_curve_colors(self, count):
+        """Curve colours for `count` point spectra, from the spectrum colour tool."""
+        colormap = self.spectrum_colormap_selector.currentText()
+        if colormap == SPECTRUM_DISTINCT_COLORS:
+            return [SPECTRUM_CURVE_COLORS[i % len(SPECTRUM_CURVE_COLORS)] for i in range(count)]
+        return colormap_colors(colormap, count)
+
+    @Slot(str)
+    def _spectrum_colormap_changed(self, _name):
+        # Recolour the plotted point spectra; a single measured spectrum keeps
+        # the accent colour and nothing happens.
+        self._plot_selected_point_spectra(
+            self.parameter_panel.selected_rapid_point_indices(), rescale_unlocked=False
+        )
+
+    def _plot_spectra(self, curves, rescale_unlocked=True):
+        """Plot spectra given as (name, channel data, colour) triples, listing
+        their channels; a colour of None means the current accent colour."""
+        channels = []
+        for _, data, _ in curves:
+            channels.extend(name for name in self._spectrum_channels(data) if name not in channels)
         selected = self.spectrum_channel_selector.currentText()
         if selected not in channels:
             selected = self._default_spectrum_channel(channels)
-        self._spectrum_channels_data = data
+        self._spectrum_curves = list(curves)
         self.spectrum_channel_selector.blockSignals(True)
         self.spectrum_channel_selector.clear()
         self.spectrum_channel_selector.addItems(channels)
@@ -3179,33 +5855,141 @@ class StepScanGui(QMainWindow):
         self.spectrum_channel_selector.setToolTip(
             "Spectrum channel" if channels else "Measure a spectrum to choose its channel"
         )
-        self._draw_spectrum_channel(selected)
+        self._draw_spectrum_channel(selected, rescale_unlocked=rescale_unlocked)
 
     @Slot(str)
     def _display_spectrum_channel(self, channel):
-        if not channel or not self._spectrum_channels_data:
+        if not channel or not self._spectrum_curves:
             return
         self._draw_spectrum_channel(channel)
         self.status_field_2.setText(f"Spectrum: {channel}")
 
-    def _draw_spectrum_channel(self, channel):
-        if self.spectrum_plot is None:
+    @staticmethod
+    def _spectrum_axis_label(channel):
+        """Y-axis title and units for a channel: ...A is amplitude, ...P is phase."""
+        if channel.endswith("A"):
+            return f"{channel} amplitude", "a.u."
+        if channel.endswith("P"):
+            return f"{channel} phase", "rad"
+        return channel, None
+
+    def _points_with_spectra(self, rows):
+        spectra = self.image_preview.point_spectra()
+        return [row for row in rows if 0 <= row < len(spectra) and spectra[row] is not None]
+
+    @Slot(list)
+    def _update_add_reference_button(self, rows):
+        self.parameter_panel.rapid_points_add_reference_button.setEnabled(
+            bool(self._points_with_spectra(rows))
+        )
+
+    @Slot(list)
+    def _add_point_spectra_to_references(self, rows):
+        """Copy the spectra of the given points into the reference list."""
+        rows = self._points_with_spectra(rows)
+        if not rows:
+            self.status_field_4.setText("Selected points have no spectrum")
             return
-        self.spectrum_plot.clear()
-        data = self._spectrum_channels_data
-        if channel not in data:
+        spectra = self.image_preview.point_spectra()
+        records = self.image_preview.overlay_point_records()
+        added = self.parameter_panel.add_reference_spectra([
+            {
+                "name": records[row][2] or f"Point {row + 1}",
+                "spectra": {name: np.array(values, copy=True) for name, values in spectra[row].items()},
+                "source": f"Point {row + 1}: x = {records[row][0]:.4f} um, y = {records[row][1]:.4f} um",
+                "path": None,
+            }
+            for row in rows
+        ])
+        self.status_field_4.setText(
+            f"Added {added} point spectr{'um' if added == 1 else 'a'} to the references"
+        )
+
+    @Slot()
+    def _reference_spectrum_changed(self):
+        """Redraw the displayed spectra with or without the reference normalization."""
+        channel = self.spectrum_channel_selector.currentText()
+        if not channel or not self._spectrum_curves:
             return
+        self._draw_spectrum_channel(channel)
+        reference = self.parameter_panel.active_reference_spectrum()
+        if reference is None:
+            self.status_field_4.setText("Showing spectra without reference")
+        elif self._normalization_reference(channel) is None:
+            self.status_field_4.setText(f"Reference cannot normalize {channel}; showing raw spectra")
+        else:
+            self.status_field_4.setText(f"Normalized to {reference['name'] or 'reference'}")
+
+    def _normalization_reference(self, channel):
+        """(reference channel data, pySNOM DataType) to normalize `channel`
+        with, or None when no reference is applied or it cannot be used."""
+        reference = self.parameter_panel.active_reference_spectrum()
+        if reference is None or NormalizeSpectrum is None:
+            return None
+        datatype = spectrum_datatype(channel)
+        if datatype is None or channel not in reference["spectra"]:
+            return None
+        return reference["spectra"], datatype
+
+    @staticmethod
+    def _spectrum_xy(data, channel):
         y = np.ravel(np.asarray(data[channel], dtype=float))
         x = data.get("Wavenumber")
         x = None if x is None else np.ravel(np.asarray(x, dtype=float))
-        xs = x if x is not None and x.size == y.size else np.arange(y.size)
-        is_phase = channel.endswith("P")
-        self.spectrum_plot.setLabel(
-            "left", "Phase" if is_phase else "Amplitude", units="rad" if is_phase else "a.u."
-        )
-        self.spectrum_plot.plot(
-            xs, y, pen=pg.mkPen(self.accent_color, width=2), name=channel
-        )
+        has_axis = x is not None and x.size == y.size
+        return (x if has_axis else np.arange(y.size, dtype=float)), y, has_axis
+
+    def _normalized_spectrum(self, x, y, has_axis, reference, channel, datatype):
+        """`y` normalized to the reference with pySNOM's NormalizeSpectrum.
+
+        A reference on a different wavenumber axis is interpolated onto `x`;
+        points outside the reference's range become NaN.
+        """
+        ref_x, ref_y, ref_has_axis = self._spectrum_xy(reference, channel)
+        if ref_y.size != y.size or (has_axis and ref_has_axis and not np.allclose(ref_x, x)):
+            if not (has_axis and ref_has_axis):
+                return None
+            order = np.argsort(ref_x)
+            ref_y = np.interp(x, ref_x[order], ref_y[order], left=np.nan, right=np.nan)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            result = np.asarray(NormalizeSpectrum(datatype=datatype).transform(y, ref_y), dtype=float)
+        result[~np.isfinite(result)] = np.nan
+        return result
+
+    def _draw_spectrum_channel(self, channel, rescale_unlocked=True):
+        if self.spectrum_plot is None:
+            return
+        self.spectrum_plot.clear()
+        curves = self._spectrum_curves
+        if not any(channel in data for _, data, _ in curves):
+            return
+        title, units = self._spectrum_axis_label(channel)
+        normalization = self._normalization_reference(channel)
+        if normalization is not None:
+            reference, datatype = normalization
+            title = f"{title} / reference"
+            if datatype == DataTypes.Amplitude:
+                units = None
+        rotation = self._phase_rotation(channel)
+        if rotation is not None:
+            title = f"{title}, rotated"
+        self.spectrum_plot.setLabel("left", title, units=units)
+        for name, data, color in curves:
+            color = color or self.accent_color
+            if channel not in data:
+                continue
+            xs, y, has_axis = self._spectrum_xy(data, channel)
+            if normalization is not None:
+                normalized = self._normalized_spectrum(xs, y, has_axis, reference, channel, datatype)
+                if normalized is not None:
+                    y = normalized
+            # The wavenumber-dependent rotation needs a wavenumber axis.
+            if rotation is not None and (has_axis or rotation.constant_shift):
+                y = np.asarray(rotation.transform(y, xs), dtype=float)
+            self.spectrum_plot.plot(
+                xs, y, pen=pg.mkPen(color, width=2), name=name or channel, connect="finite"
+            )
+        self._apply_spectrum_limits(rescale_unlocked=rescale_unlocked)
 
     def _build_correction_popup(self):
         self.correction_popup = FloatingPanel(self, "correctionPopup")
@@ -3237,6 +6021,9 @@ class StepScanGui(QMainWindow):
 
     def get_image(self):
         panel = self.parameter_panel
+        if panel.active_tab_name() == STEP_SCAN_TAB:
+            self.measure_drift_reference()
+            return
         if not self.connected:
             self._show_simulated_spectrum()
             return
@@ -3247,6 +6034,58 @@ class StepScanGui(QMainWindow):
         else:
             self._start_measurement(panel.current_parameters())
 
+    def measure_drift_reference(self):
+        """Measure Single on the Step Scan tab: one white-light scan of the
+        drift reference area with its own parameters (position, area,
+        pixels, integration time, rotation and mirror position). Without a
+        reference area an error is shown and nothing is measured. Without an
+        instrument, a recorded image is shown, centred on the reference area.
+        """
+        label = DRIFT_REFERENCE_SINGLE_LABEL
+        try:
+            parameters = self.parameter_panel.drift_reference_scan_parameters()
+        except NoReferenceAreaError as error:
+            self.status_field_4.setText("Select a drift reference area")
+            QMessageBox.critical(self, label, str(error))
+            return
+        if self.connected:
+            self._start_measurement(parameters, reference=True, label=label)
+        else:
+            self._show_simulated_drift_reference(parameters)
+
+    def _show_simulated_drift_reference(self, settings):
+        """Offline drift reference scan: the recorded image of the simulated
+        step scan, centred on the reference area, after simulated scan time
+        (simulated_single_ms) with progress."""
+        if self._measurement_thread is not None or self._simulation_busy or self.sequence_running():
+            self.status_field_4.setText("Measurement in progress")
+            return
+        label = f"{DRIFT_REFERENCE_SINGLE_LABEL} (simulated)"
+        try:
+            data, parameters = read_simulated_overview(SIMULATED_OVERVIEW_FILE, settings)
+        except Exception as error:
+            self.status_field_4.setText("Simulated drift reference failed")
+            QMessageBox.warning(self, label, f"Could not load simulated image: {error}")
+            return
+        # The recorded image keeps its size and pixels, centred where the
+        # reference area would be measured (as in the offline step scan).
+        parameters = replace(
+            parameters,
+            scanner_position_x=settings.scanner_position_x,
+            scanner_position_y=settings.scanner_position_y,
+        )
+
+        def finish(elapsed_seconds):
+            self._measurement_is_fourier = False
+            self._measurement_parameters = parameters
+            self._single_measurement_succeeded(data, elapsed_seconds)
+
+        self._measurement_label = label
+        self.status_field_2.setText(
+            f"Measuring: {parameters.pixel_area_x} x {parameters.pixel_area_y} px"
+        )
+        self._simulate_acquisition(self.simulated_single_ms, finish)
+
     def start_overview_map(self):
         parameters = replace(self.overview_map_parameters)
         if not self.connected:
@@ -3255,7 +6094,9 @@ class StepScanGui(QMainWindow):
         self._start_measurement(parameters, overview=True)
 
     def _show_simulated_overview(self, settings):
-        if self._measurement_thread is not None:
+        """Without an instrument, the Overview Map shows a recorded .gwy scan
+        after simulated scan time (simulated_overview_ms) with progress."""
+        if self._measurement_thread is not None or self._simulation_busy:
             self.status_field_4.setText("Measurement in progress")
             return
         try:
@@ -3264,14 +6105,131 @@ class StepScanGui(QMainWindow):
             self.status_field_4.setText("Simulated overview failed")
             QMessageBox.warning(self, "Overview Map", f"Could not load simulated overview: {error}")
             return
+
+        def finish(elapsed_seconds):
+            self._measurement_is_fourier = False
+            self._measurement_parameters = parameters
+            self._single_measurement_succeeded(data, elapsed_seconds)
+
         self._measurement_label = "Overview Map (simulated)"
+        self.status_field_2.setText(
+            f"Measuring: {parameters.pixel_area_x} x {parameters.pixel_area_y} px"
+        )
+        self._simulate_acquisition(self.simulated_overview_ms, finish)
+
+    def simulation_running(self):
+        """True while an offline acquisition (single, overview, sequence) runs."""
+        return self._simulation_busy
+
+    def _set_simulation_busy(self, busy, progress=None):
+        """Lock the acquisition controls while an offline acquisition runs and
+        show its progress: `progress` returns (fraction, remaining seconds)."""
+        self._simulation_busy = busy
+        self._simulated_progress = progress if busy else None
+        for control in (
+            self.parameter_panel.scan_start_button,
+            self.parameter_panel.reference_start_button,
+            self.connect_action,
+        ):
+            control.setEnabled(not busy)
+        self._set_acquisition_enabled(self.get_image_button, not busy)
+        self._set_acquisition_enabled(self.start_sequence_button, not busy)
+        if not busy:
+            self.connect_action.setEnabled(not self.connected)
+        if self._simulated_progress is not None:
+            self._progress_timer.start()
+            self._update_simulated_progress()
+        else:
+            self._progress_timer.stop()
+
+    @Slot()
+    def _update_simulated_progress(self):
+        if self._simulated_progress is not None:
+            self.status_field_3.setText(format_progress(*self._simulated_progress()))
+
+    def _simulate_acquisition(self, duration_ms, finish):
+        """Run an offline acquisition for `duration_ms` with progress, then
+        call finish(elapsed seconds)."""
+        started = monotonic()
+
+        def progress():
+            elapsed = monotonic() - started
+            fraction = 1.0 if duration_ms <= 0 else min(1.0, elapsed * 1000.0 / duration_ms)
+            return fraction, max(0.0, duration_ms / 1000.0 - elapsed)
+
+        self._simulated_finish = lambda: finish(monotonic() - started)
+        self.status_field_4.setText(f"{self._measurement_label} running")
+        self._set_simulation_busy(True, progress)
+        self._acquisition_timer.start(max(0, int(duration_ms)))
+
+    @Slot()
+    def _finish_simulated_acquisition(self):
+        self._acquisition_timer.stop()
+        finish, self._simulated_finish = self._simulated_finish, None
+        if finish is None:
+            return
+        self._set_simulation_busy(False)
+        finish()
+
+    def load_recorded_sequence(self):
+        """Load a recorded rapid scan: its overview and its point spectra.
+
+        The overview image comes from the WL .gwy file; every raw NF S
+        spectrum (not the NORM files) becomes a named, measured point overlay
+        at its scanner position, with its spectrum (see
+        ImagePreview.point_spectra), so selecting points in the list plots
+        their spectra. The Si reference spectrum is added to the reference
+        spectra list. Returns False (with a warning) if it cannot be read.
+        """
+        if self._measurement_thread is not None or self._simulation_busy:
+            self.status_field_4.setText("Measurement in progress")
+            return False
+        try:
+            data, parameters = read_simulated_overview(
+                SIMULATED_SEQUENCE_OVERVIEW_FILE, replace(self.overview_map_parameters)
+            )
+            spectra = read_simulated_sequence_spectra(SIMULATED_SEQUENCE_FOLDER)
+        except Exception as error:
+            self.status_field_4.setText("Recorded rapid scan failed")
+            QMessageBox.warning(self, "Recorded rapid scan", f"Could not load it: {error}")
+            return False
+
+        self._measurement_label = "Recorded rapid scan"
         self._measurement_is_fourier = False
         self._measurement_parameters = parameters
         self._single_measurement_succeeded(data, 0.0)
 
+        # The recorded points replace the cast ones.
+        preview = self.image_preview
+        preview.clear_overlays()
+        for record in spectra:
+            x, y = record["position"]
+            preview.overlays.append({
+                "type": "point",
+                "points": [QPointF(x, y)],
+                "names": {0: record["name"]},
+                "status": {0: POINT_MEASURED},
+                "spectra": {0: record["spectra"]},
+            })
+        preview.update()
+        preview._notify_points()
+        preview.point_statuses_changed.emit(preview.point_statuses())
+        self._load_simulated_reference()
+        self.status_field_4.setText(f"Recorded rapid scan: {len(spectra)} spectra loaded")
+        return True
+
+    def _load_simulated_reference(self):
+        """Add the recorded Si reference spectrum to the reference list, once."""
+        panel = self.parameter_panel
+        path = SIMULATED_REFERENCE_FILE
+        if any(Path(known).resolve() == path for known in panel.reference_spectrum_paths()):
+            return
+        panel.load_reference_spectra([str(path)])
+
     def _show_simulated_spectrum(self):
-        """Without an instrument, Measure Single loads a recorded spectrum."""
-        if self._measurement_thread is not None:
+        """Without an instrument, Measure Single shows a recorded spectrum
+        after simulated measurement time (simulated_single_ms) with progress."""
+        if self._measurement_thread is not None or self._simulation_busy:
             self.status_field_4.setText("Measurement in progress")
             return
         try:
@@ -3280,9 +6238,14 @@ class StepScanGui(QMainWindow):
             self.status_field_4.setText("Simulated spectrum failed")
             QMessageBox.warning(self, "Measure Single", f"Could not load simulated spectrum: {error}")
             return
+
+        def finish(elapsed_seconds):
+            self._measurement_is_fourier = True
+            self._single_measurement_succeeded(result, elapsed_seconds)
+
         self._measurement_label = "Measure Single (simulated)"
-        self._measurement_is_fourier = True
-        self._single_measurement_succeeded(result, 0.0)
+        self.status_field_2.setText("Measuring: 1 x 1 px")
+        self._simulate_acquisition(self.simulated_single_ms, finish)
 
     def start_reference_scan(self):
         reference = self.reference_area_parameters
@@ -3296,10 +6259,30 @@ class StepScanGui(QMainWindow):
             return
         self._start_measurement(replace(reference), reference=True)
 
+    def _tip_in_contact(self, label):
+        """Whether the tip is in contact with the sample, so that the
+        measurement `label` may start. Measurements never approach the
+        sample themselves: if the tip is not in contact, an error tells the
+        user to approach first. The state is read now from the instrument
+        (the status-bar monitor may lag), else the last monitored state."""
+        try:
+            state = read_tip_state(self.context)
+        except Exception:
+            state = self.tip_state
+        if state == TIP_IN_CONTACT:
+            return True
+        self._show_tip_state(state)
+        self.status_field_4.setText("Tip out of contact")
+        QMessageBox.critical(
+            self, label, TIP_APPROACHING_MESSAGE if state == TIP_APPROACHING else TIP_OUT_OF_CONTACT_MESSAGE
+        )
+        return False
+
     def _start_measurement(
-        self, parameters, *, overview=False, reference=False, fourier_parameters=None
+        self, parameters, *, overview=False, reference=False, fourier_parameters=None,
+        label=None,
     ):
-        label = (
+        label = label or (
             "Reference" if reference else "Overview Map" if overview
             else "Measure Single (Fourier)" if fourier_parameters else "Measure Single"
         )
@@ -3313,23 +6296,25 @@ class StepScanGui(QMainWindow):
         if self._measurement_thread is not None:
             self.status_field_4.setText("Measurement in progress")
             return
+        if not self._tip_in_contact(label):
+            return
 
         self._measurement_label = label
         self._measurement_parameters = parameters
         self._measurement_is_fourier = fourier_parameters is not None
         if fourier_parameters:
             self.status_field_2.setText("Measuring: 1 x 1 px")
-            self.status_field_3.setText(f"{fourier_parameters['integration_time']:.1f} ms/px")
         else:
             self.status_field_2.setText(
                 f"Measuring: {parameters.pixel_area_x} x {parameters.pixel_area_y} px"
             )
-            self.status_field_3.setText(f"{parameters.integration_time:.1f} ms/px")
+        # Replaced by the scan progress once the scan reports it.
+        self.status_field_3.setText("Starting\u2026")
         self.status_field_4.setText(f"{label} running")
-        self.get_image_button.setEnabled(False)
+        self._set_acquisition_enabled(self.get_image_button, False)
         self.parameter_panel.scan_start_button.setEnabled(False)
         self.parameter_panel.reference_start_button.setEnabled(False)
-        self.start_sequence_button.setEnabled(False)
+        self._set_acquisition_enabled(self.start_sequence_button, False)
         self.connect_action.setEnabled(False)
         self.disconnect_action.setEnabled(False)
         QApplication.processEvents()
@@ -3338,7 +6323,6 @@ class StepScanGui(QMainWindow):
         self._measurement_worker = SingleMeasurementWorker(
             self.handler,
             self.context,
-            self.approach_sample,
             parameters,
             overview=overview,
             reference=reference,
@@ -3347,6 +6331,7 @@ class StepScanGui(QMainWindow):
         self._measurement_worker.moveToThread(self._measurement_thread)
         self._measurement_thread.started.connect(self._measurement_worker.run)
         self._measurement_worker.measured.connect(self._single_measurement_succeeded)
+        self._measurement_worker.progress.connect(self._show_measurement_progress)
         self._measurement_worker.failed.connect(self._single_measurement_failed)
         self._measurement_worker.finished.connect(self._measurement_thread.quit)
         self._measurement_worker.finished.connect(self._measurement_worker.deleteLater)
@@ -3354,46 +6339,69 @@ class StepScanGui(QMainWindow):
         self._measurement_thread.finished.connect(self._measurement_thread.deleteLater)
         self._measurement_thread.start()
 
+    @Slot(float, object)
+    def _show_measurement_progress(self, fraction, remaining_seconds):
+        self.status_field_3.setText(format_progress(fraction, remaining_seconds))
+
     @Slot(object, float)
     def _single_measurement_succeeded(self, image_data, elapsed_seconds):
         if getattr(self, "_measurement_is_fourier", False):
             self.spectrum_data = image_data
             self._plot_spectrum(image_data)
             self.status_field_2.setText("Measured: Fourier spectrum")
-            self.status_field_3.setText(f"{elapsed_seconds / 60.0:.1f} min")
+            self.status_field_3.setText(f"Done in {format_duration(round(elapsed_seconds))}")
             self.status_field_4.setText(f"{self._measurement_label} complete")
             return
+        selected_channel = self.image_channel_selector.currentText()
         try:
-            if not image_data:
-                raise ValueError("Scan finished, but no data was returned.")
-            selected_channel = self.image_channel_selector.currentText()
-            channel = (
-                selected_channel if selected_channel in image_data else next(iter(image_data))
-            )
-            self.image_preview.set_image_data(self._display_data(image_data[channel]), channel)
-            if self._measurement_parameters is not None:
-                self.image_preview.set_image_parameters(
-                    replace(self._measurement_parameters)
-                )
+            channel = self._show_image_channels(image_data, self._measurement_parameters)
         except Exception as error:
             self.status_field_4.setText("Preview failed")
             QMessageBox.warning(self, "Preview failed", str(error))
             return
-        self._image_channels = image_data
-        self.image_channel_selector.blockSignals(True)
-        self.image_channel_selector.clear()
-        self.image_channel_selector.addItems(list(image_data))
-        self.image_channel_selector.setCurrentText(channel)
-        self.image_channel_selector.blockSignals(False)
-        self.image_channel_selector.setEnabled(True)
         self.status_field_2.setText(
             f"Measured: {channel}"
         )
-        self.status_field_3.setText(f"{elapsed_seconds / 60.0:.1f} min")
+        self.status_field_3.setText(f"Done in {format_duration(round(elapsed_seconds))}")
+        if self._measurement_label.startswith("Overview Map"):
+            self._clear_rapid_scan()
         if selected_channel and selected_channel != channel:
             self.status_field_4.setText(f"{selected_channel} unavailable; showing {channel}")
         else:
             self.status_field_4.setText(f"{self._measurement_label} complete")
+
+    def _clear_rapid_scan(self):
+        """Start the Rapid Scan afresh on a new overview: its points (with
+        their states and spectra) and the plotted spectra belong to the old
+        map. Loaded reference spectra are kept."""
+        self.image_preview.clear_points()
+        self.image_preview.clear_reference_image()
+        self.parameter_panel.set_point_marker_colors({})
+        self.spectrum_data = None
+        self._plot_spectra([])
+        self._update_add_reference_button([])
+
+    def _show_image_channels(self, image_data, parameters, reset_view=True):
+        """Show measured image channels: the selected channel if measured,
+        else the first, placed by `parameters`. Returns the channel shown."""
+        if not image_data:
+            raise ValueError("Scan finished, but no data was returned.")
+        selected_channel = self.image_channel_selector.currentText()
+        channel = selected_channel if selected_channel in image_data else next(iter(image_data))
+        self.image_preview.set_image_data(self._display_data(image_data[channel]), channel)
+        if parameters is not None:
+            self.image_preview.set_image_parameters(replace(parameters), reset_view=reset_view)
+        self._image_channels = image_data
+        if [self.image_channel_selector.itemText(i) for i in range(self.image_channel_selector.count())] != list(image_data):
+            self.image_channel_selector.blockSignals(True)
+            self.image_channel_selector.clear()
+            self.image_channel_selector.addItems(list(image_data))
+            self.image_channel_selector.blockSignals(False)
+        self.image_channel_selector.blockSignals(True)
+        self.image_channel_selector.setCurrentText(channel)
+        self.image_channel_selector.blockSignals(False)
+        self.image_channel_selector.setEnabled(True)
+        return channel
 
     @Slot(str)
     def _display_image_channel(self, channel):
@@ -3462,6 +6470,7 @@ class StepScanGui(QMainWindow):
 
     @Slot(str)
     def _single_measurement_failed(self, message):
+        self.status_field_3.setText("")
         self.status_field_4.setText(f"{self._measurement_label} failed")
         QMessageBox.critical(self, f"{self._measurement_label} failed", message)
 
@@ -3470,10 +6479,10 @@ class StepScanGui(QMainWindow):
         self._measurement_thread.wait()
         self._measurement_thread = None
         self._measurement_worker = None
-        self.get_image_button.setEnabled(True)
+        self._set_acquisition_enabled(self.get_image_button, True)
         self.parameter_panel.scan_start_button.setEnabled(True)
         self.parameter_panel.reference_start_button.setEnabled(True)
-        self.start_sequence_button.setEnabled(True)
+        self._set_acquisition_enabled(self.start_sequence_button, True)
         self.connect_action.setEnabled(not self.connected)
         self.disconnect_action.setEnabled(self.connected)
 
@@ -3525,6 +6534,29 @@ class StepScanGui(QMainWindow):
         self.connection_status.setText("Connected")
         self.status_field_4.setText(f"Connected to {HOST}")
         self.disconnect_action.setEnabled(True)
+        self._start_tip_monitor(context)
+
+    def _start_tip_monitor(self, context):
+        """Follow the tip state live while connected (and through the
+        departure on disconnect)."""
+        self._stop_tip_monitor()
+        self._tip_monitor = TipStateMonitor(context, self.tip_state_changed.emit).start()
+
+    def _stop_tip_monitor(self):
+        if self._tip_monitor is not None:
+            self._tip_monitor.stop()
+            self._tip_monitor = None
+
+    @Slot(object)
+    def _show_tip_state(self, state, simulated=False):
+        """Show the tip state (TIP_* or None when unknown) in the status bar."""
+        self.tip_state = state
+        if state not in TIP_STATE_DISPLAY:
+            self.tip_status.setText("Tip: \u2014")
+            return
+        text, color = TIP_STATE_DISPLAY[state]
+        suffix = " (simulated)" if simulated else ""
+        self.tip_status.setText(f'<span style="color:{color}">\u25cf</span> {text}{suffix}')
 
     @Slot(str)
     def _connection_failed(self, message):
@@ -3587,6 +6619,8 @@ class StepScanGui(QMainWindow):
         self.disconnect_action.setEnabled(self.connected)
 
     def _clear_connection_state(self):
+        self._stop_tip_monitor()
+        self._show_tip_state(None)
         self.handler = None
         self.context = None
         self.nea = None
@@ -3598,15 +6632,464 @@ class StepScanGui(QMainWindow):
         self.status_field_4.setText("Parameters saved")
 
     def start_sequence(self):
-        active_tab = self.parameter_panel.active_tab_name()
-        self.status_field_2.setText(f"Start: {active_tab}")
-        self.status_field_3.setText("")
-        QMessageBox.information(
-            self,
-            "Start sequence",
-            f"Active tab: {active_tab}",
+        """Start Sequence: the step scan on the Step Scan tab, the rapid scan
+        on the Rapid Scan tab; while one runs, Stop Sequence."""
+        if self._running_sequence is not None:
+            self.stop_sequence()
+            return
+        if self._simulation_busy:
+            self.status_field_4.setText("Measurement in progress")
+            return
+        if self.parameter_panel.active_tab_name() == STEP_SCAN_TAB:
+            self.start_step_scan_sequence()
+        else:
+            self.start_rapid_scan_sequence()
+
+    def sequence_running(self):
+        """True while a step scan or rapid scan runs."""
+        return self._running_sequence is not None
+
+    def step_scan_running(self):
+        return self._running_sequence == "step"
+
+    def rapid_scan_running(self):
+        return self._running_sequence == "rapid"
+
+    def start_step_scan_sequence(self):
+        """Start the drift-corrected step-scan sequence of the Step Scan tab
+        (run_driftCorrectedStepscan in DriftCorrectedStepscan.ipynb).
+
+        The mirror positions come from the step-scan fields, the image
+        settings only from the drift reference area: without one, an error
+        is shown and nothing starts. Without an instrument, the sequence runs
+        on a recorded image, centred there, with a simulated sample drift.
+        """
+        label = "Step-scan sequence"
+        if self._disconnect_thread is not None:
+            self.status_field_4.setText("Disconnect in progress")
+            return
+        if self._measurement_thread is not None or self._simulation_busy:
+            self.status_field_4.setText("Measurement in progress")
+            return
+        panel = self.parameter_panel
+        try:
+            positions, _ = panel.step_scan_positions()
+        except ValueError as error:
+            self.status_field_4.setText("Invalid step-scan sequence")
+            QMessageBox.warning(self, label, str(error))
+            return
+        try:
+            parameters = panel.step_scan_image_parameters()
+        except NoReferenceAreaError as error:
+            self.status_field_4.setText("Select a drift reference area")
+            QMessageBox.critical(self, label, str(error))
+            return
+        if self.connected:
+            if not self._tip_in_contact(label):
+                return
+            scanner = MicroscopeStepScanner(self.handler, self.context, parameters)
+            purge_seconds = parameters.purge_delay * 60.0
+        else:
+            label += " (simulated)"
+            try:
+                center = parameters.scanner_position_x, parameters.scanner_position_y
+                data, parameters = read_simulated_overview(SIMULATED_OVERVIEW_FILE, parameters)
+                # The recorded image keeps its size and pixels, centred where
+                # the sequence would measure.
+                parameters = replace(
+                    parameters, scanner_position_x=center[0], scanner_position_y=center[1]
+                )
+                scanner = SimulatedStepScanner(
+                    data, parameters, scan_seconds=self.simulated_step_scan_ms / 1000.0
+                )
+            except Exception as error:
+                self.status_field_4.setText("Simulated step scan failed")
+                QMessageBox.warning(self, label, f"Could not load simulated image: {error}")
+                return
+            purge_seconds = 0.0
+
+        worker = StepScanSequenceWorker(
+            parameters, positions, scanner, purge_seconds=purge_seconds
+        )
+        self._measurement_label = label
+        self._measurement_is_fourier = False
+        self._measurement_parameters = parameters
+        self.step_scan_sequence = worker.sequence
+        self._step_scan_first_image = True
+        panel.clear_sequence_drift()
+        self.status_field_2.setText(f"{worker.sequence.total} images")
+        worker.purging.connect(self._step_scan_purging)
+        self._start_sequence_worker(
+            "step", worker, self._step_scan_image_started, self._step_scan_image_measured,
+            self._step_scan_completed, self._step_scan_stopped,
         )
 
+    def start_rapid_scan_sequence(self):
+        """Start the rapid scan of the Rapid Scan tab: a spectrum at every
+        listed point, in list order.
+
+        With drift correction the points are measured Repeats times (one
+        pass over all points after another), and the drift reference area is
+        measured first and again after every Reference-after points; the
+        drift since the previous reference moves every later point (see
+        rapid_scan_sequence). Without it every point is measured once.
+        Without an instrument the spectra are a recorded one and the drift
+        reference a recorded image with a simulated sample drift.
+        """
+        label = "Rapid scan"
+        if self._disconnect_thread is not None:
+            self.status_field_4.setText("Disconnect in progress")
+            return
+        if self._measurement_thread is not None or self._simulation_busy:
+            self.status_field_4.setText("Measurement in progress")
+            return
+        panel = self.parameter_panel
+        preview = self.image_preview
+        sources = preview.point_sources()
+        if not sources:
+            self.status_field_4.setText("No measurement points")
+            QMessageBox.warning(
+                self, label,
+                "Add measurement points first: draw points, lines or areas on the image "
+                "with the overlay tools.",
+            )
+            return
+        drift_corrected = panel.rapid_drift_enabled.isChecked()
+        reference = None
+        if drift_corrected:
+            try:
+                reference = panel.drift_reference_scan_parameters()
+            except NoReferenceAreaError as error:
+                self.status_field_4.setText("Select a drift reference area")
+                QMessageBox.critical(self, label, str(error))
+                return
+        rapid = panel.rapid_scan_parameters()
+        point_seconds = rapid_point_seconds(
+            rapid["spectral_pixels"], rapid["averaging"], rapid["integration_time"]
+        )
+        reference_scanner = None
+        alignment = reference
+        if self.connected:
+            if not self._tip_in_contact(label):
+                return
+            point_scanner = MicroscopeRapidScanner(
+                self.handler, self.context, rapid, rotation=panel.current_parameters().rotation
+            )
+            if drift_corrected:
+                reference_scanner = MicroscopeStepScanner(self.handler, self.context, reference)
+        else:
+            label += " (simulated)"
+            try:
+                spectrum = read_simulated_spectrum(SIMULATED_SPECTRUM_FILE)
+                point_scanner = SimulatedRapidScanner(
+                    spectrum, scan_seconds=self.simulated_rapid_point_ms / 1000.0
+                )
+                if drift_corrected:
+                    data, recorded = read_simulated_overview(SIMULATED_OVERVIEW_FILE, reference)
+                    # The recorded image keeps its size and pixels, centred
+                    # on the reference area.
+                    alignment = replace(
+                        recorded,
+                        scanner_position_x=reference.scanner_position_x,
+                        scanner_position_y=reference.scanner_position_y,
+                    )
+                    reference_scanner = SimulatedStepScanner(
+                        data, alignment, scan_seconds=self.simulated_step_scan_ms / 1000.0
+                    )
+            except Exception as error:
+                self.status_field_4.setText("Simulated rapid scan failed")
+                QMessageBox.warning(self, label, f"Could not load simulated data: {error}")
+                return
+        records = preview.overlay_point_records()
+        self._rapid_sources = {}
+        points = []
+        for (overlay, index), (x, y, name) in zip(sources, records):
+            key = (id(overlay), index)
+            self._rapid_sources[key] = (overlay, index)
+            points.append(RapidPoint(key=key, name=name, x=x, y=y))
+        try:
+            sequence = DriftCorrectedRapidScan(
+                points, point_scanner,
+                repeats=panel.number_of_repeats.value(),
+                reference_after=panel.reference_after_points.value() if drift_corrected else None,
+                reference_parameters=alignment,
+                measure_reference=reference_scanner,
+                drift_channel=panel.drift_reference_image.currentText() or DRIFT_CHANNEL,
+                point_seconds=point_seconds,
+                reference_seconds=estimated_duration(
+                    1, alignment.pixel_area_x, alignment.pixel_area_y, alignment.integration_time
+                ) if drift_corrected else 0.0,
+            )
+        except ValueError as error:
+            self.status_field_4.setText("Invalid rapid scan")
+            QMessageBox.warning(self, label, str(error))
+            return
+
+        # The listed points are measured afresh: earlier spectra are dropped.
+        self.rapid_point_repeats = {key: [] for key in self._rapid_sources}
+        self._rapid_measuring = None
+        for overlay, index in sources:
+            overlay.get("spectra", {}).pop(index, None)
+            overlay.setdefault("status", {})[index] = POINT_PENDING
+        preview.update()
+        preview.point_statuses_changed.emit(preview.point_statuses())
+        preview.clear_reference_image()
+        panel.clear_rapid_drift()
+        # The points stay where they are while they are measured.
+        preview.set_active_tool(None)
+        preview.set_overlay_editing_enabled(False)
+
+        worker = RapidScanSequenceWorker(sequence, point_scanner, reference_scanner)
+        self.rapid_scan_sequence = sequence
+        self._measurement_label = label
+        self._measurement_is_fourier = True
+        references = sequence.total - sequence.point_measurements
+        self.status_field_2.setText(
+            f"{sequence.point_measurements} spectra"
+            + (f" \u00b7 {references} drift references" if references else "")
+        )
+        preview.points_changed.connect(self._rapid_points_changed)
+        self._start_sequence_worker(
+            "rapid", worker, self._rapid_step_started, self._rapid_step_measured,
+            self._rapid_scan_completed, self._rapid_scan_stopped,
+        )
+
+    def _start_sequence_worker(self, kind, worker, started, measured, completed, stopped):
+        """Run a sequence worker in _measurement_thread; while it runs only
+        Stop Sequence is available."""
+        self._running_sequence = kind
+        self._set_sequence_controls(True)
+        self.status_field_3.setText("Starting\u2026")
+        self.status_field_4.setText(f"{self._measurement_label} running")
+
+        thread = QThread(self)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.step_started.connect(started)
+        worker.step_measured.connect(measured)
+        worker.progress.connect(self._show_measurement_progress)
+        worker.completed.connect(completed)
+        worker.stopped.connect(stopped)
+        worker.failed.connect(self._sequence_failed)
+        # Direct, so that the thread also ends while the window waits for it
+        # on close.
+        worker.finished.connect(thread.quit, Qt.DirectConnection)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(self._sequence_finished)
+        thread.finished.connect(thread.deleteLater)
+        self._measurement_thread = thread
+        self._measurement_worker = worker
+        thread.start()
+
+    def stop_sequence(self):
+        """Cancel the running measurement and end the sequence."""
+        worker = self._measurement_worker
+        if self._running_sequence is None or worker is None or worker.stop_requested():
+            return
+        worker.request_stop()
+        self._set_acquisition_enabled(self.start_sequence_button, False)
+        self.start_sequence_button.setText("Stopping\u2026")
+        self.status_field_4.setText(f"Stopping {self._measurement_label}\u2026")
+
+    stop_step_scan = stop_sequence
+
+    def _set_sequence_controls(self, running):
+        """While a sequence runs, only Stop Sequence is available."""
+        for control in (
+            self.parameter_panel.scan_start_button,
+            self.parameter_panel.reference_start_button,
+        ):
+            control.setEnabled(not running)
+        self._set_acquisition_enabled(self.get_image_button, not running)
+        self.connect_action.setEnabled(not running and not self.connected)
+        self.disconnect_action.setEnabled(not running and self.connected)
+        self._set_acquisition_enabled(self.start_sequence_button, True)
+        self.start_sequence_button.setText("Stop Sequence" if running else "Start Sequence")
+        self.start_sequence_button.setIcon(self._material_icon("stop" if running else "play"))
+
+    @Slot(str)
+    def _sequence_failed(self, message):
+        self.status_field_3.setText("")
+        self.status_field_4.setText(f"{self._measurement_label} failed")
+        QMessageBox.critical(self, f"{self._measurement_label} failed", message)
+
+    @Slot()
+    def _sequence_finished(self):
+        if self._measurement_thread is not None:
+            self._measurement_thread.wait()
+        kind = self._running_sequence
+        self._measurement_thread = None
+        self._measurement_worker = None
+        self._running_sequence = None
+        if kind == "rapid":
+            self._end_rapid_scan()
+        self._set_sequence_controls(False)
+
+    _step_scan_finished = _sequence_finished
+
+    @Slot(float)
+    def _step_scan_purging(self, remaining_seconds):
+        self.status_field_3.setText(f"Purging \u00b7 {format_duration(remaining_seconds)} left")
+
+    @Slot(object)
+    def _step_scan_image_started(self, image):
+        which = "Drift reference" if image.index == 0 else f"Image {image.index}/{image.total - 1}"
+        self.status_field_2.setText(f"{which} \u00b7 {image.mirror_position:.3f} \u00b5m")
+        if image.drift is not None:
+            self.status_field_4.setText(
+                f"Drift {image.drift[0]:+.3f}, {image.drift[1]:+.3f} \u00b5m"
+            )
+            self.parameter_panel.add_sequence_drift(image.index, image.drift)
+
+    @Slot(object, object)
+    def _step_scan_image_measured(self, image, data):
+        parameters = replace(
+            self._measurement_parameters,
+            scanner_position_x=image.center_x,
+            scanner_position_y=image.center_y,
+            mirror_position=image.mirror_position,
+            name=image.name,
+        )
+        try:
+            # Keep the user's zoom after the first image.
+            self._show_image_channels(data, parameters, reset_view=self._step_scan_first_image)
+        except Exception as error:
+            # Not modal: the sequence goes on.
+            self.status_field_4.setText(f"Preview failed: {error}")
+        self._step_scan_first_image = False
+
+    @Slot(object, float)
+    def _step_scan_completed(self, sequence, elapsed_seconds):
+        self.status_field_3.setText(f"Done in {format_duration(round(elapsed_seconds))}")
+        self.status_field_4.setText(
+            f"{self._measurement_label} complete: {sequence.measured} images"
+        )
+
+    @Slot(object)
+    def _step_scan_stopped(self, sequence):
+        self.status_field_3.setText("")
+        self.status_field_4.setText(
+            f"{self._measurement_label} stopped after {sequence.measured}/{sequence.total} images"
+        )
+
+    def _rapid_point_source(self, step):
+        """(overlay, index) of the point a rapid-scan step measures, or None
+        if it is no longer listed."""
+        source = self._rapid_sources.get(step.point.key)
+        if source is None:
+            return None
+        overlay, index = source
+        if not any(overlay is known for known in self.image_preview.overlays):
+            return None
+        return source
+
+    @Slot(object)
+    def _rapid_points_changed(self, _records):
+        """Points deleted during the rapid scan are left out."""
+        listed = {(id(overlay), index) for overlay, index in self.image_preview.point_sources()}
+        worker = self._measurement_worker
+        if isinstance(worker, RapidScanSequenceWorker):
+            worker.skip_points([key for key in self._rapid_sources if key not in listed])
+
+    @Slot(object)
+    def _rapid_step_started(self, step):
+        preview = self.image_preview
+        preview.set_tip_position(step.x, step.y)
+        if step.kind != POINT:
+            self.status_field_2.setText(
+                f"Drift reference {step.reference} \u00b7 x {step.x:.3f}, y {step.y:.3f} \u00b5m"
+            )
+            return
+        source = self._rapid_point_source(step)
+        if source is not None and preview.set_point_state(*source, POINT_MEASURING):
+            self._rapid_measuring = step.point.key
+        repeats = self.rapid_scan_sequence.repeats if self.rapid_scan_sequence else 1
+        passes = f" \u00b7 pass {step.repeat}/{repeats}" if repeats > 1 else ""
+        self.status_field_2.setText(f"Measuring: {step.point.name}{passes}")
+
+    @Slot(object, object)
+    def _rapid_step_measured(self, step, data):
+        sequence = self.rapid_scan_sequence
+        if step.kind != POINT:
+            self._show_drift_reference(step, data)
+            if step.drift is not None:
+                self.parameter_panel.add_rapid_drift(step.reference, step.drift)
+                self.status_field_4.setText(
+                    f"Drift {step.drift[0]:+.3f}, {step.drift[1]:+.3f} \u00b5m \u00b7 "
+                    f"correction {step.correction[0]:+.3f}, {step.correction[1]:+.3f} \u00b5m"
+                )
+            return
+        self._rapid_measuring = None
+        spectrum = data.get("spectra") or data.get("interferograms") if hasattr(data, "get") else None
+        if not spectrum:
+            return
+        repeats = self.rapid_point_repeats.setdefault(step.point.key, [])
+        repeats.append(spectrum)
+        # The point shows the average of its spectra so far.
+        average = average_spectra(repeats)
+        source = self._rapid_point_source(step)
+        if source is not None and self.image_preview.set_point_state(*source, POINT_MEASURED, average):
+            self.parameter_panel.set_point_marker_colors({})
+            self.image_preview.set_highlight_colors({})
+            self._plot_spectra([(step.point.name, average, None)])
+        if sequence is not None:
+            self.status_field_4.setText(
+                f"{self._measurement_label}: {sequence.measured_points}/"
+                f"{sequence.point_measurements} spectra"
+            )
+
+    def _show_drift_reference(self, step, data):
+        """Show a measured drift reference in the reference rectangle."""
+        sequence = self.rapid_scan_sequence
+        channel = sequence.drift_channel if sequence is not None else DRIFT_CHANNEL
+        if not hasattr(data, "get") or data.get(channel) is None:
+            return
+        area = self.reference_area_parameters
+        try:
+            self.image_preview.set_reference_image(data[channel], channel, area)
+        except Exception as error:
+            # Not modal: the scan goes on.
+            self.status_field_4.setText(f"Drift reference preview failed: {error}")
+
+    @Slot(object, float)
+    def _rapid_scan_completed(self, sequence, elapsed_seconds):
+        self._show_rapid_scan_summary(sequence)
+        self.status_field_3.setText(f"Done in {format_duration(round(elapsed_seconds))}")
+        self.status_field_4.setText(
+            f"{self._measurement_label} complete: {sequence.measured_points} spectra"
+        )
+
+    @Slot(object)
+    def _rapid_scan_stopped(self, sequence):
+        self._show_rapid_scan_summary(sequence)
+        self.status_field_3.setText("")
+        self.status_field_4.setText(
+            f"{self._measurement_label} stopped after {sequence.measured_points}/"
+            f"{sequence.point_measurements} spectra"
+        )
+
+    def _show_rapid_scan_summary(self, sequence):
+        """After the rapid scan: the total drift correction, or the points."""
+        if sequence.drift_corrected:
+            x, y = sequence.correction
+            self.status_field_2.setText(f"Drift correction {x:+.3f}, {y:+.3f} \u00b5m")
+        else:
+            count = len({step.point.key for step in sequence.steps if step.point is not None})
+            self.status_field_2.setText(f"Measured: {count} point{'' if count == 1 else 's'}")
+
+    def _end_rapid_scan(self):
+        """After the rapid scan: a point left measuring goes back to its
+        last state, and the points can be edited again."""
+        try:
+            self.image_preview.points_changed.disconnect(self._rapid_points_changed)
+        except (RuntimeError, TypeError):
+            pass
+        key, self._rapid_measuring = self._rapid_measuring, None
+        source = self._rapid_sources.get(key)
+        if source is not None:
+            measured = bool(self.rapid_point_repeats.get(key))
+            self.image_preview.set_point_state(*source, POINT_MEASURED if measured else POINT_PENDING)
+        self._update_overlay_tools_state(self.parameter_panel.active_tab_name())
 
 def main():
     app = QApplication(sys.argv)

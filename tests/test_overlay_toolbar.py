@@ -25,6 +25,48 @@ class OverlayToolbarTests(unittest.TestCase):
     def tearDown(self):
         self.window.close()
 
+    def _settle(self):
+        # A new list height reaches the scroll area one nested layout per
+        # event-loop pass (group, tab, tab widget, panel, scroll area).
+        for _ in range(12):
+            self.app.processEvents()
+
+    def _drag_grip(self, grip, dy):
+        start = QPoint(grip.width() // 2, grip.height() // 2)
+        QTest.mousePress(grip, Qt.LeftButton, pos=start)
+        QTest.mouseMove(grip, start + QPoint(0, dy))
+        QTest.mouseRelease(grip, Qt.LeftButton, pos=start + QPoint(0, dy))
+        self._settle()
+
+    def test_measurement_points_list_is_vertically_resizable(self):
+        from step_scan_app import (
+            RAPID_POINTS_DEFAULT_HEIGHT, RAPID_POINTS_MAX_HEIGHT, RAPID_POINTS_MIN_HEIGHT,
+        )
+        panel = self.window.parameter_panel
+        panel.tabs.setCurrentIndex(1)
+        self._settle()
+        tree, grip = panel.rapid_points_list, panel.rapid_points_grip
+        self.assertEqual(tree.height(), RAPID_POINTS_DEFAULT_HEIGHT)
+        self.assertEqual(grip.cursor().shape(), Qt.SizeVerCursor)
+        # The grip sits right below the list.
+        self.assertGreaterEqual(grip.mapTo(panel, QPoint(0, 0)).y(), tree.mapTo(panel, QPoint(0, tree.height())).y())
+
+        self._drag_grip(grip, 120)
+        self.assertEqual(tree.height(), RAPID_POINTS_DEFAULT_HEIGHT + 120)
+        self.assertGreaterEqual(grip.mapTo(panel, QPoint(0, 0)).y(), tree.mapTo(panel, QPoint(0, tree.height())).y())
+        self._drag_grip(grip, -50)
+        self.assertEqual(tree.height(), RAPID_POINTS_DEFAULT_HEIGHT + 70)
+        # Limited to the minimum and maximum.
+        self._drag_grip(grip, -2000)
+        self.assertEqual(tree.height(), RAPID_POINTS_MIN_HEIGHT)
+        self._drag_grip(grip, 5000)
+        self.assertEqual(tree.height(), RAPID_POINTS_MAX_HEIGHT)
+        # The panel scrolls rather than squeezing the list.
+        self.assertGreaterEqual(panel.height(), RAPID_POINTS_MAX_HEIGHT)
+        QTest.mouseDClick(grip, Qt.LeftButton, pos=QPoint(grip.width() // 2, 5))
+        self._settle()
+        self.assertEqual(tree.height(), RAPID_POINTS_DEFAULT_HEIGHT)
+
     def test_cast_points_are_listed_with_rapid_scan_parameters(self):
         self.window.show()
         self.app.processEvents()
@@ -35,7 +77,7 @@ class OverlayToolbarTests(unittest.TestCase):
         preview.update()
         self.app.processEvents()
         self.app.processEvents()
-        self.assertEqual(panel.rapid_points_list.count(), 4)
+        self.assertEqual(panel.rapid_point_count(), 4)
         self.assertIn("50.5000", panel.rapid_point_widget(0).coordinates_text())
         panel.rapid_averaging.setValue(7)
         parameters = panel.rapid_point_parameters()
@@ -45,7 +87,7 @@ class OverlayToolbarTests(unittest.TestCase):
         preview.clear_overlays()
         self.app.processEvents()
         self.app.processEvents()
-        self.assertEqual(panel.rapid_points_list.count(), 0)
+        self.assertEqual(panel.rapid_point_count(), 0)
 
     def _cast_point_and_line(self):
         preview = self.window.image_preview
@@ -54,14 +96,23 @@ class OverlayToolbarTests(unittest.TestCase):
         preview._notify_points()
         return preview, self.window.parameter_panel
 
+    def _cast_points(self):
+        """Four single points: points that get P1, P2, ... names (the points
+        of lines and areas are named after their linescan or areascan)."""
+        preview = self.window.image_preview
+        for x, y in ((50.5, 49.25), (49, 49), (50, 49), (51, 49)):
+            preview.overlays.append({"type": "point", "points": [QPointF(x, y)]})
+        preview._notify_points()
+        return preview, self.window.parameter_panel
+
     def _select_rows(self, panel, rows):
         panel.rapid_points_list.clearSelection()
         for row in rows:
-            panel.rapid_points_list.item(row).setSelected(True)
+            panel.rapid_point_item(row).setSelected(True)
 
     def test_deleting_listed_points_removes_them_from_overlays(self):
         preview, panel = self._cast_point_and_line()
-        self.assertEqual(panel.rapid_points_list.count(), 4)
+        self.assertEqual(panel.rapid_point_count(), 4)
         self.assertFalse(panel.rapid_points_delete_button.isEnabled())
 
         # The single point overlay disappears entirely.
@@ -71,8 +122,8 @@ class OverlayToolbarTests(unittest.TestCase):
         panel.rapid_points_delete_button.click()
         self.assertEqual([o["type"] for o in preview.overlays], ["line"])
         self.assertEqual(preview.overlay_points(), [(49.0, 49.0), (50.0, 49.0), (51.0, 49.0)])
-        self.assertEqual(panel.rapid_points_list.count(), 3)
-        self.assertEqual(panel.rapid_points_count.text(), "3 points")
+        self.assertEqual(panel.rapid_point_count(), 3)
+        self.assertEqual(panel.rapid_points_count.text(), "3 points \u00b7 1 linescan")
         self.assertEqual(preview.highlighted_points, [])
         self.assertFalse(panel.rapid_points_delete_button.isEnabled())
 
@@ -94,89 +145,398 @@ class OverlayToolbarTests(unittest.TestCase):
         self._select_rows(panel, [0])
         panel.delete_selected_rapid_points()
         self.assertEqual(preview.overlays, [])
-        self.assertEqual(panel.rapid_points_list.count(), 0)
+        self.assertEqual(panel.rapid_point_count(), 0)
+
+    def test_line_points_are_grouped_as_a_collapsible_linescan(self):
+        preview, panel = self._cast_point_and_line()
+        tree = panel.rapid_points_list
+        # The single point, then the line's Linescan row holding its 3 points.
+        self.assertEqual(tree.topLevelItemCount(), 2)
+        self.assertIs(tree.topLevelItem(0), panel.rapid_point_item(0))
+        header = panel.linescan_item(1)
+        self.assertIs(tree.topLevelItem(1), header)
+        self.assertEqual([header.child(i) for i in range(header.childCount())],
+                         [panel.rapid_point_item(row) for row in (1, 2, 3)])
+        widget = panel.linescan_widgets()[0]
+        self.assertEqual(widget.title(), "Linescan 1")
+        self.assertEqual(widget.detail_text(), "3 points \u00b7 2.000 um \u00b7 0.0\u00b0")
+        # Point numbers run on through the linescan.
+        self.assertEqual(panel.rapid_point_widget(3).index_label.text(), "4")
+
+        # Collapsed at first; the chevron opens and closes it.
+        self.assertFalse(header.isExpanded())
+        widget.toggle_button.click()
+        self.assertTrue(header.isExpanded())
+        self.assertEqual(widget.toggle_button.arrowType(), Qt.DownArrow)
+        # Stays open while the line moves and when one of its points is deleted.
+        preview._move_overlay(preview.overlays[1], QPointF(0.0, 0.5))
+        preview._notify_points()
+        self.assertTrue(panel.linescan_item(1).isExpanded())
+        preview.delete_points([2])
+        self.assertTrue(panel.linescan_item(1).isExpanded())
+        self.assertEqual(panel.linescan_widgets()[0].detail_text(), "2 points \u00b7 2.000 um \u00b7 0.0\u00b0")
+        widget = panel.linescan_widgets()[0]
+        widget.toggle_button.click()
+        self.assertFalse(panel.linescan_item(1).isExpanded())
+
+        # A second line is Linescan 2.
+        preview.overlays.append({"type": "line", "points": [QPointF(49, 50), QPointF(49, 51)], "spacing": 0.5})
+        preview._notify_points()
+        self.assertEqual([w.title() for w in panel.linescan_widgets()], ["Linescan 1", "Linescan 2"])
+        self.assertEqual(panel.linescan_widgets()[1].detail_text(), "3 points \u00b7 1.000 um \u00b7 90.0\u00b0")
+        self.assertEqual(panel.rapid_points_count.text(), "6 points \u00b7 2 linescans")
+
+    def test_linescan_names_are_editable(self):
+        preview, panel = self._cast_point_and_line()
+        line = preview.overlays[1]
+        editor = panel.linescan_widgets()[0].name_edit
+        self.assertEqual(editor.text(), "Linescan 1")
+        editor.clear()
+        QTest.keyClicks(editor, "Gold edge")
+        self.assertEqual(line["linescan_name"], "Gold edge")
+        # Typing does not rebuild the row, so the editor keeps its cursor.
+        self.assertIs(panel.linescan_widgets()[0].name_edit, editor)
+        self.assertEqual(editor.cursorPosition(), len("Gold edge"))
+
+        # The name follows the line when it moves and when its points change.
+        preview._move_overlay(line, QPointF(0.0, 0.5))
+        preview._notify_points()
+        preview.delete_points([2])
+        self.assertEqual(panel.linescan_widgets()[0].title(), "Gold edge")
+
+        # New lines continue the count; a deleted line's number is not reused.
+        second = {"type": "line", "points": [QPointF(49, 50), QPointF(49, 51)], "spacing": 0.5}
+        preview.overlays.append(second)
+        preview._notify_points()
+        self.assertEqual([w.title() for w in panel.linescan_widgets()], ["Gold edge", "Linescan 2"])
+        panel.linescan_widgets()[1].delete_button.click()
+        preview.overlays.append({"type": "line", "points": [QPointF(49, 50), QPointF(50, 50)], "spacing": 0.5})
+        preview._notify_points()
+        self.assertEqual([w.title() for w in panel.linescan_widgets()], ["Gold edge", "Linescan 3"])
+
+        # A cleared name stays empty instead of getting a default again.
+        editor = panel.linescan_widgets()[0].name_edit
+        editor.clear()
+        editor.textEdited.emit("")
+        preview._notify_points()
+        self.assertEqual(line["linescan_name"], "")
+        self.assertEqual(panel.linescan_widgets()[0].title(), "")
+
+        # The count starts over once no line is left.
+        preview.clear_overlays()
+        preview._notify_points()
+        preview.overlays.append({"type": "line", "points": [QPointF(49, 50), QPointF(50, 50)], "spacing": 0.5})
+        preview._notify_points()
+        self.assertEqual([w.title() for w in panel.linescan_widgets()], ["Linescan 1"])
+
+    def test_linescan_points_are_named_after_their_linescan(self):
+        preview, panel = self._cast_point_and_line()
+        line = preview.overlays[1]
+        names = lambda: [r[2] for r in preview.overlay_point_records()]
+        self.assertEqual(names(), ["P1", "Linescan 1_P1", "Linescan 1_P2", "Linescan 1_P3"])
+        # A single point after the linescan is numbered by its place in the list.
+        preview.overlays.append({"type": "point", "points": [QPointF(50, 50)]})
+        preview._notify_points()
+        self.assertEqual(names()[-1], "P5")
+
+        # Renaming the linescan renames its points, in the list too.
+        editor = panel.linescan_widgets()[0].name_edit
+        editor.clear()
+        QTest.keyClicks(editor, "Edge")
+        self.assertEqual(names()[1:4], ["Edge_P1", "Edge_P2", "Edge_P3"])
+        self.assertEqual([panel.rapid_point_widget(row).name() for row in (1, 2, 3)],
+                         ["Edge_P1", "Edge_P2", "Edge_P3"])
+        self.assertEqual([p.name for p in panel.rapid_point_parameters()][1:4],
+                         ["Edge_P1", "Edge_P2", "Edge_P3"])
+
+        # A point keeps its place number when another is deleted; a longer
+        # line names its new points.
+        preview.delete_points([2])
+        self.assertEqual(names()[1:3], ["Edge_P1", "Edge_P3"])
+        line["points"][1] = QPointF(52, 49)
+        preview._reset_excluded_points(line)
+        preview._notify_points()
+        self.assertEqual(names()[1:5], ["Edge_P1", "Edge_P2", "Edge_P3", "Edge_P4"])
+
+        # Without a linescan name the points are P1, P2, ...
+        editor = panel.linescan_widgets()[0].name_edit
+        editor.clear()
+        editor.textEdited.emit("")
+        self.assertEqual(names()[1:3], ["P1", "P2"])
+
+        # Linescan point names cannot be edited; single point names can.
+        widget = panel.rapid_point_widget(1)
+        self.assertTrue(widget.name_edit.isReadOnly())
+        widget.name_edited.emit("Other")
+        self.assertEqual(names()[1], "P1")
+        preview.set_point_name(1, "Other")
+        self.assertEqual(names()[1], "P1")
+        self.assertFalse(panel.rapid_point_widget(0).name_edit.isReadOnly())
+
+    def test_moved_order(self):
+        from step_scan_app import RapidPointTree
+        order = RapidPointTree.moved_order
+        self.assertEqual(order(4, [3], 0), [3, 0, 1, 2])
+        self.assertEqual(order(4, [0], 4), [1, 2, 3, 0])
+        self.assertEqual(order(4, [0, 2], 4), [1, 3, 0, 2])
+        self.assertEqual(order(4, [1, 3], 1), [0, 1, 3, 2])
+        self.assertEqual(order(4, [1, 3], 0), [1, 3, 0, 2])
+        self.assertEqual(order(4, [1], 2), [0, 1, 2, 3])
+
+    def test_points_and_linescans_can_be_reordered(self):
+        preview, panel = self._cast_point_and_line()
+        line = preview.overlays[1]
+        preview.overlays.append({"type": "point", "points": [QPointF(50, 50)]})
+        preview._notify_points()
+        names = lambda: [r[2] for r in preview.overlay_point_records()]
+        self._rename(panel, 0, "A")
+        self._rename(panel, 4, "B")
+        self.assertEqual(names(), ["P1_A", "Linescan 1_P1", "Linescan 1_P2", "Linescan 1_P3", "P5_B"])
+        preview.set_point_state(line, 0, "measured", {"O2A": [1.0, 2.0]})
+
+        # Top-level rows: A, Linescan 1, B. Move B to the top: renumbered.
+        panel.move_rapid_point_rows([2], 0)
+        self.assertEqual(names(), ["P1_B", "P2_A", "Linescan 1_P1", "Linescan 1_P2", "Linescan 1_P3"])
+        self.assertEqual(preview.overlay_points()[0], (50.0, 50.0))
+        # The list is numbered in the new order; the linescan stays whole.
+        self.assertEqual([panel.rapid_point_widget(row).full_name() for row in range(5)], names())
+        self.assertEqual([panel.rapid_point_widget(row).index_label.text() for row in range(5)],
+                         ["1", "2", "3", "4", "5"])
+        header = panel.linescan_item(1)
+        self.assertIs(panel.rapid_points_list.topLevelItem(2), header)
+        self.assertEqual(header.childCount(), 3)
+        # States, spectra and parameters follow their points.
+        self.assertEqual(preview.point_statuses(), ["pending", "pending", "measured", "pending", "pending"])
+        self.assertEqual(panel.point_status(2), "measured")
+        self.assertIsNotNone(preview.point_spectra()[2])
+        self.assertEqual([p.name for p in panel.rapid_point_parameters()], names())
+
+        # Move the linescan to the top, then B to the end.
+        panel.move_rapid_point_rows([2], 0)
+        self.assertEqual(names(), ["Linescan 1_P1", "Linescan 1_P2", "Linescan 1_P3", "P4_B", "P5_A"])
+        panel.move_rapid_point_rows([1], 3)
+        self.assertEqual(names(), ["Linescan 1_P1", "Linescan 1_P2", "Linescan 1_P3", "P4_A", "P5_B"])
+        self.assertEqual(panel.rapid_point_widget(3).index_label.text(), "4")
+
+        # Deleting uses the new order.
+        preview.delete_points([3])
+        self.assertEqual(names(), ["Linescan 1_P1", "Linescan 1_P2", "Linescan 1_P3", "P4_B"])
+        # New points go to the end; the order of the others is kept.
+        preview.overlays.append({"type": "point", "points": [QPointF(49.5, 50)]})
+        preview._notify_points()
+        self.assertEqual(names()[-2:], ["P4_B", "P5"])
+        self.assertEqual(names()[0], "Linescan 1_P1")
+
+    def test_only_top_level_rows_can_be_dragged_and_dropped_between(self):
+        from types import SimpleNamespace
+        preview, panel = self._cast_point_and_line()
+        tree = panel.rapid_points_list
+        panel.linescan_widgets()[0].toggle_button.click()
+        self.app.processEvents()
+        point, header = tree.topLevelItem(0), tree.topLevelItem(1)
+        child = header.child(0)
+        self.assertTrue(point.flags() & Qt.ItemIsDragEnabled)
+        self.assertTrue(header.flags() & Qt.ItemIsDragEnabled)
+        self.assertFalse(child.flags() & Qt.ItemIsDragEnabled)
+        for item in (point, header, child):
+            self.assertFalse(item.flags() & Qt.ItemIsDropEnabled)
+
+        def target(y):
+            position = QPointF(20, y)
+            return tree._drop_target(SimpleNamespace(position=lambda: position))
+        rect = tree.visualItemRect(point)
+        self.assertEqual(target(rect.top() + 2), 0)
+        self.assertEqual(target(rect.bottom() - 2), 1)
+        self.assertIsNone(target(tree.visualItemRect(child).center().y()))
+        # Below the last row (the linescan, closed): to the end.
+        panel.linescan_widgets()[0].toggle_button.click()
+        self.app.processEvents()
+        self.assertEqual(target(tree.visualItemRect(header).bottom() + 10), 2)
+
+    def test_area_points_are_grouped_as_an_areascan(self):
+        preview = self.window.image_preview
+        panel = self.window.parameter_panel
+        preview.overlays.append({"type": "point", "points": [QPointF(50.5, 50.5)]})
+        # 2 rows (y 49, 50) x 3 columns (x 49, 50, 51), drawn from (49, 49).
+        area = {"type": "rectangle", "points": [QPointF(49, 49), QPointF(51, 50)],
+                "spacing_x": 1.0, "spacing_y": 1.0}
+        preview.overlays.append(area)
+        preview._notify_points()
+        names = lambda: [r[2] for r in preview.overlay_point_records()]
+        # Row and column from 0: first row, second column is P01.
+        self.assertEqual(names(), [
+            "P1", "Areascan 1_P00", "Areascan 1_P01", "Areascan 1_P02",
+            "Areascan 1_P10", "Areascan 1_P11", "Areascan 1_P12",
+        ])
+        self.assertEqual(preview.overlay_points()[2], (50.0, 49.0))
+
+        tree = panel.rapid_points_list
+        self.assertEqual(tree.topLevelItemCount(), 2)
+        header = panel.areascan_item(1)
+        self.assertEqual(header.childCount(), 6)
+        self.assertFalse(header.isExpanded())
+        widget = panel.areascan_widgets()[0]
+        self.assertEqual(panel.linescan_widgets(), [])
+        self.assertEqual(widget.title(), "Areascan 1")
+        self.assertEqual(widget.name_edit.placeholderText(), "Areascan name")
+        self.assertEqual(widget.detail_text(), "6 points \u00b7 2 \u00d7 3 grid \u00b7 2.000 \u00d7 1.000 um")
+        self.assertEqual(panel.rapid_points_count.text(), "7 points \u00b7 1 areascan")
+        self.assertTrue(panel.rapid_point_widget(2).name_edit.isReadOnly())
+        self.assertIn("areascan", panel.rapid_point_widget(2).name_edit.toolTip())
+
+        # Renaming the areascan renames its points.
+        editor = widget.name_edit
+        editor.clear()
+        QTest.keyClicks(editor, "Flake")
+        self.assertEqual(area["areascan_name"], "Flake")
+        self.assertEqual(names()[1:3], ["Flake_P00", "Flake_P01"])
+        self.assertEqual(panel.rapid_point_widget(2).name(), "Flake_P01")
+
+        # Deleted points leave the others' names; the group moves as one row.
+        preview.delete_points([2])
+        self.assertEqual(names()[1:3], ["Flake_P00", "Flake_P02"])
+        panel.move_rapid_point_rows([1], 0)
+        self.assertEqual(names()[0], "Flake_P00")
+        self.assertEqual(names()[-1], "P6")
+        # Grown, it keeps its points together and names the new ones.
+        area["points"][1] = QPointF(51, 51)
+        preview._reset_excluded_points(area)
+        preview._notify_points()
+        self.assertEqual(names()[-2:], ["Flake_P22", "P10"])
+
+        # A second area, and a line, are counted separately.
+        preview.overlays.append({"type": "ellipse", "points": [QPointF(48, 48), QPointF(50, 50)],
+                                 "spacing_x": 1.0, "spacing_y": 1.0})
+        preview.overlays.append({"type": "line", "points": [QPointF(49, 51), QPointF(50, 51)], "spacing": 0.5})
+        preview._notify_points()
+        self.assertEqual([w.title() for w in panel.areascan_widgets()], ["Flake", "Areascan 2"])
+        self.assertEqual([w.title() for w in panel.linescan_widgets()], ["Linescan 1"])
+        self.assertTrue(panel.rapid_points_count.text().endswith("1 linescan \u00b7 2 areascans"))
+        # The ellipse leaves out its corners, but keeps the cells' names.
+        ellipse_names = [n for n in names() if n.startswith("Areascan 2")]
+        self.assertEqual(ellipse_names, ["Areascan 2_P01", "Areascan 2_P10", "Areascan 2_P11",
+                                         "Areascan 2_P12", "Areascan 2_P21"])
+        self.assertEqual(panel.areascan_widgets()[1].detail_text(),
+                         "5 points \u00b7 3 \u00d7 3 grid \u00b7 2.000 \u00d7 2.000 um")
+
+        # Its delete button removes the whole area.
+        panel.areascan_widgets()[1].delete_button.click()
+        self.assertEqual([o["type"] for o in preview.overlays], ["point", "rectangle", "line"])
+
+    def test_areascan_point_names_pad_rows_and_columns(self):
+        preview = self.window.image_preview
+        # 2 rows x 11 columns: two digits each.
+        preview.overlays.append({"type": "rectangle", "points": [QPointF(45, 49), QPointF(55, 50)],
+                                 "spacing_x": 1.0, "spacing_y": 1.0})
+        preview._notify_points()
+        names = [r[2] for r in preview.overlay_point_records()]
+        self.assertEqual(len(names), 22)
+        self.assertEqual(names[:2], ["Areascan 1_P0000", "Areascan 1_P0001"])
+        self.assertEqual(names[10], "Areascan 1_P0010")
+        self.assertEqual(names[-1], "Areascan 1_P0110")
+        # Without a name, just the place.
+        preview.set_scan_name(id(preview.overlays[0]), "")
+        self.assertEqual(preview.overlay_point_records()[0][2], "P0000")
+
+    def test_selecting_a_linescan_selects_its_points(self):
+        preview, panel = self._cast_point_and_line()
+        panel.rapid_points_list.clearSelection()
+        panel.linescan_item(1).setSelected(True)
+        self.assertEqual(panel.selected_rapid_point_indices(), [1, 2, 3])
+        self.assertEqual(preview.highlighted_points, [1, 2, 3])
+        # With a point of its own, the union; Delete removes the whole line.
+        panel.rapid_point_item(0).setSelected(True)
+        panel.rapid_point_item(2).setSelected(True)
+        self.assertEqual(panel.selected_rapid_point_indices(), [0, 1, 2, 3])
+        panel.linescan_item(1).setSelected(False)
+        panel.rapid_point_item(0).setSelected(False)
+        panel.linescan_item(1).setSelected(True)
+        panel.rapid_points_delete_button.click()
+        self.assertEqual([o["type"] for o in preview.overlays], ["point"])
+        self.assertEqual(panel.linescan_widgets(), [])
+        self.assertEqual(panel.rapid_points_count.text(), "1 point")
+
+    def test_linescan_delete_button_and_status(self):
+        preview, panel = self._cast_point_and_line()
+        line = preview.overlays[1]
+        widget = panel.linescan_widgets()[0]
+        self.assertEqual(widget.status, "pending")
+        preview.set_point_state(line, 0, "measured")
+        widget = panel.linescan_widgets()[0]
+        self.assertEqual(widget.status, "measuring")
+        self.assertEqual(widget.detail_text(), "1/3 measured \u00b7 3 points \u00b7 2.000 um \u00b7 0.0\u00b0")
+        preview.set_point_state(line, 1, "measured")
+        preview.set_point_state(line, 2, "measured")
+        self.assertEqual(widget.status, "measured")
+        self.assertEqual(widget.detail_text(), "3 points \u00b7 2.000 um \u00b7 0.0\u00b0")
+        widget.delete_button.click()
+        self.assertEqual([o["type"] for o in preview.overlays], ["point"])
+        self.assertEqual(panel.rapid_point_count(), 1)
 
     def _rename(self, panel, row, name):
         editor = panel.rapid_point_widget(row).name_edit
         editor.clear()
         QTest.keyClicks(editor, name)
 
-    def test_cast_points_get_incremental_default_names(self):
-        preview, panel = self._cast_point_and_line()
-        self.assertEqual(
-            [r[2] for r in preview.overlay_point_records()], ["P1", "P2", "P3", "P4"]
-        )
-        self.assertEqual(panel.rapid_point_widget(3).name(), "P4")
-        self.assertEqual([p.name for p in panel.rapid_point_parameters()], ["P1", "P2", "P3", "P4"])
+    def test_point_names_start_with_their_list_number(self):
+        preview, panel = self._cast_points()
+        names = lambda: [r[2] for r in preview.overlay_point_records()]
+        self.assertEqual(names(), ["P1", "P2", "P3", "P4"])
+        # The row shows the prefix beside an empty name field.
+        widget = panel.rapid_point_widget(3)
+        self.assertEqual((widget.prefix_label.text(), widget.name()), ("P4", ""))
+        self.assertTrue(widget.prefix_label.isVisibleTo(widget))
+        self.assertEqual([p.name for p in panel.rapid_point_parameters()], names())
 
-        # Deleted numbers are not reused; new points continue the count.
+        # Typed text is added to the prefix.
+        self._rename(panel, 2, "Gold edge")
+        self.assertEqual(names(), ["P1", "P2", "P3_Gold edge", "P4"])
+        self.assertEqual(panel.rapid_point_widget(2).full_name(), "P3_Gold edge")
+        self.assertEqual([p.name for p in panel.rapid_point_parameters()][2], "P3_Gold edge")
+
+        # Deleting renumbers the points after it; their text goes with them.
         preview.delete_points([1])
-        preview.overlays.append({"type": "point", "points": [QPointF(50, 50)]})
-        preview._notify_points()
-        self.assertEqual(
-            [r[2] for r in preview.overlay_point_records()], ["P1", "P3", "P4", "P5"]
-        )
+        self.assertEqual(names(), ["P1", "P2_Gold edge", "P3"])
+        widget = panel.rapid_point_widget(1)
+        self.assertEqual((widget.prefix_label.text(), widget.name()), ("P2", "Gold edge"))
 
-        # A longer line keeps its names (and its deleted point) and only
-        # names the new points.
-        line = preview.overlays[1]
-        line["points"][1] = QPointF(53, 49)
-        preview._notify_points()
-        self.assertEqual(
-            [r[2] for r in preview.overlay_point_records()],
-            ["P1", "P3", "P4", "P6", "P7", "P5"],
-        )
-
-        # No numbers are used while an overlay is being dragged.
-        preview.drag_mode = "line_end"
-        line["points"][1] = QPointF(55, 49)
-        preview._notify_points()
-        self.assertEqual([r[2] for r in preview.overlay_point_records()][-3:], ["", "", "P5"])
-        preview.drag_mode = None
-        preview._notify_points()
-        self.assertEqual(
-            [r[2] for r in preview.overlay_point_records()],
-            ["P1", "P3", "P4", "P6", "P7", "P8", "P9", "P5"],
-        )
-
-        # The count starts over once every point is gone.
-        preview.clear_overlays()
-        preview._notify_points()
-        preview.overlays.append({"type": "point", "points": [QPointF(50, 50)]})
-        preview._notify_points()
-        self.assertEqual([r[2] for r in preview.overlay_point_records()], ["P1"])
+        # Reordering renumbers too.
+        panel.move_rapid_point_rows([2], 0)
+        self.assertEqual(names(), ["P1", "P2", "P3_Gold edge"])
+        self.assertEqual(panel.rapid_point_widget(2).prefix_label.text(), "P3")
+        self.assertEqual(panel.rapid_point_widget(2).name(), "Gold edge")
 
     def test_point_names_follow_their_points(self):
-        preview, panel = self._cast_point_and_line()
+        preview, panel = self._cast_points()
         self._rename(panel, 0, "Gold edge")
         self._rename(panel, 2, "Substrate")
         self.assertEqual(
             [r[2] for r in preview.overlay_point_records()],
-            ["Gold edge", "P2", "Substrate", "P4"],
+            ["P1_Gold edge", "P2", "P3_Substrate", "P4"],
         )
         self.assertEqual(
             [p.name for p in panel.rapid_point_parameters()],
-            ["Gold edge", "P2", "Substrate", "P4"],
+            ["P1_Gold edge", "P2", "P3_Substrate", "P4"],
         )
         # Typing does not rebuild the row, so the editor keeps its cursor.
         editor = panel.rapid_point_widget(0).name_edit
         self.assertEqual(editor.cursorPosition(), len("Gold edge"))
 
-        # Moving the line keeps its names; deleting a row shifts the rest up.
-        preview._move_overlay(preview.overlays[1], QPointF(0.0, 0.5))
+        # Moving a point keeps its name; deleting a row shifts the rest up.
+        preview._move_overlay(preview.overlays[2], QPointF(0.0, 0.5))
         preview._notify_points()
         self.assertEqual(panel.rapid_point_widget(2).name(), "Substrate")
         self.assertIn("y = 49.5000", panel.rapid_point_widget(2).coordinates_text())
         panel.rapid_point_widget(1).delete_button.click()
-        self.assertEqual(panel.rapid_points_list.count(), 3)
+        self.assertEqual(panel.rapid_point_count(), 3)
         self.assertEqual(panel.rapid_point_widget(1).name(), "Substrate")
         self.assertEqual(panel.rapid_point_widget(1).index_label.text(), "2")
 
-        # A cleared name stays empty instead of getting a default again.
+        # A cleared name leaves just the prefix.
         self._rename(panel, 0, "")
         panel.rapid_point_widget(0).name_edit.textEdited.emit("")
         preview._notify_points()
-        self.assertEqual(preview.overlay_point_records()[0][2], "")
+        self.assertEqual(preview.overlay_point_records()[0][2], "P1")
         self.assertEqual(panel.rapid_point_widget(0).name(), "")
 
     def test_delete_key_removes_selected_points(self):

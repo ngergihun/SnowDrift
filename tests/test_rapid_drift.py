@@ -3,7 +3,7 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QGroupBox
+from PySide6.QtWidgets import QApplication, QGroupBox, QLabel
 
 from step_scan_app import ParameterPanel
 
@@ -28,6 +28,36 @@ class RapidDriftTests(unittest.TestCase):
         self.assertEqual(len(groups), 1)
         self.assertTrue(groups[0].isAncestorOf(self.panel.number_of_repeats))
         self.assertEqual(self.panel.number_of_repeats.value(), 1)
+
+    def test_reference_after_row_follows_repeats(self):
+        from PySide6.QtWidgets import QFormLayout
+
+        panel = self.panel
+        spin = panel.reference_after_points
+        def row_widget(control):
+            # The control's field in the group's form.
+            while not isinstance(control.parentWidget(), QGroupBox):
+                control = control.parentWidget()
+            return control
+
+        field = row_widget(spin)
+        group = field.parentWidget()
+        self.assertEqual(group.title(), "Drift correction parameters")
+        form = group.layout()
+        row, role = form.getWidgetPosition(field)
+        self.assertEqual(role, QFormLayout.ItemRole.FieldRole)
+        self.assertEqual(form.itemAt(row, QFormLayout.ItemRole.LabelRole).widget().text(), "Reference after")
+        # Right below Repeats per point.
+        self.assertEqual(form.getWidgetPosition(row_widget(panel.number_of_repeats))[0], row - 1)
+        # Whole points, at least 1, with its unit beside it.
+        self.assertEqual(spin.value(), 1)
+        self.assertEqual(spin.minimum(), 1)
+        spin.setValue(0)
+        self.assertEqual(spin.value(), 1)
+        spin.setValue(25)
+        self.assertEqual(spin.value(), 25)
+        units = [label.text() for label in field.findChildren(QLabel)]
+        self.assertIn("points", units)
 
     def test_area_select_remains_visible_after_switching_tabs(self):
         self.panel.show()

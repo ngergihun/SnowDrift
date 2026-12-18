@@ -1,4 +1,7 @@
 import os
+import shutil
+import tempfile
+from pathlib import Path
 import math
 import threading
 import time
@@ -10,10 +13,22 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
 
-from step_scan_app import SingleMeasurementWorker, StepScanGui, StepScanParameters
+from step_scan_app import (
+    SingleMeasurementWorker,
+    StepScanGui,
+    StepScanParameters,
+    SIMULATED_REFERENCE_FILE,
+    SIMULATED_SEQUENCE_FOLDER,
+    colormap_colors,
+    format_duration,
+    format_progress,
+    point_status_pixmap,
+    read_simulated_sequence_spectra,
+)
 
 
 class ImageChannelTests(unittest.TestCase):
@@ -23,9 +38,20 @@ class ImageChannelTests(unittest.TestCase):
 
     def setUp(self):
         self.window = StepScanGui()
+        # Measure Single and Start Sequence are only usable on the Rapid Scan
+        # and Step Scan tabs.
+        self._select_tab("Rapid Scan")
+
+    def _select_tab(self, name):
+        tabs = self.window.parameter_panel.tabs
+        tabs.setCurrentIndex(next(i for i in range(tabs.count()) if tabs.tabText(i) == name))
 
     def tearDown(self):
         self.window.close()
+
+    def _run_sequence(self):
+        """Load the recorded rapid scan: overview, measured points, spectra."""
+        self.assertTrue(self.window.load_recorded_sequence())
 
     def _draw_reference(self):
         self.window.show()
@@ -91,19 +117,23 @@ class ImageChannelTests(unittest.TestCase):
         self.assertEqual(name, "O2A")
         self.assertEqual(x[0], 500.0)
         self.assertTrue(np.all(y == 3.0))
-        self.assertEqual(window.spectrum_plot.getAxis("left").labelText, "Amplitude")
+        left_axis = window.spectrum_plot.getAxis("left")
+        self.assertEqual(left_axis.labelText, "O2A amplitude")
+        self.assertIsNone(window.spectrum_plot.getPlotItem().legend)
         for axis in ("bottom", "left"):
             plot_axis = window.spectrum_plot.getAxis(axis)
             self.assertFalse(plot_axis.autoSIPrefix)
             self.assertEqual(plot_axis.autoSIPrefixScale, 1.0)
         self.assertIn("(cm⁻¹)", window.spectrum_plot.getAxis("bottom").labelString())
-        self.assertIn("(a.u.)", window.spectrum_plot.getAxis("left").labelString())
+        self.assertIn("O2A amplitude (a.u.)", left_axis.labelString())
 
         selector.setCurrentText("O1P")
         name, _, y = self._plotted()
         self.assertEqual(name, "O1P")
         self.assertTrue(np.all(y == 2.0))
-        self.assertEqual(window.spectrum_plot.getAxis("left").labelText, "Phase")
+        self.assertEqual(left_axis.labelText, "O1P phase")
+        self.assertIn("O1P phase (rad)", left_axis.labelString())
+        self.assertEqual(window._spectrum_axis_label("Z"), ("Z", None))
         self.assertEqual(window.status_field_2.text(), "Spectrum: O1P")
 
         # A new measurement keeps the chosen channel when it is available...
@@ -113,6 +143,49 @@ class ImageChannelTests(unittest.TestCase):
         window._plot_spectrum(self._fourier_result(channels=("O0P", "O4A", "O5A")))
         self.assertEqual(selector.currentText(), "O4A")
         self.assertEqual(self._plotted()[0], "O4A")
+
+    def test_image_colormap_defaults_follow_channel_kind(self):
+        from cmap import Colormap
+
+        preview = self.window.image_preview
+        popup = self.window.colormap_popup
+        data = np.arange(16.0).reshape(4, 4)
+
+        def lut(name):
+            samples = np.asarray(Colormap(name)(np.linspace(0.0, 1.0, 256)), dtype=float)
+            return (samples[:, :3] * 255).astype(np.uint8)
+
+        for channel, expected in (
+            ("O2A", "blackbody"), ("M1P", "seismic"), ("R-O3A", "blackbody"),
+            ("R-M1P", "seismic"), ("Z", "gray"),
+        ):
+            with self.subTest(channel=channel):
+                preview.set_image_data(data, channel)
+                self.assertEqual(preview.colormap_name, expected)
+                self.assertTrue(np.array_equal(preview._lut, lut(expected)))
+                self.assertEqual(popup.colormap_box.currentText(), expected)
+
+        # A colormap picked by the user is kept for that kind of channel only.
+        preview.set_image_data(data, "O2A")
+        popup.colormap_box.setCurrentText("viridis")
+        self.assertEqual(preview.colormap_name, "viridis")
+        preview.set_image_data(data, "O2P")
+        self.assertEqual(preview.colormap_name, "seismic")
+        self.assertEqual(popup.colormap_box.currentText(), "seismic")
+        preview.set_image_data(data, "M1A")
+        self.assertEqual(preview.colormap_name, "viridis")
+        self.assertEqual(popup.colormap_box.currentText(), "viridis")
+
+    def test_image_channel_selector_applies_channel_colormap(self):
+        self._run_sequence()
+        selector = self.window.image_channel_selector
+        preview = self.window.image_preview
+        self.assertEqual(preview.image_channel, "Z")
+        self.assertEqual(preview.colormap_name, "gray")
+        selector.setCurrentText("O2A")
+        self.assertEqual(preview.colormap_name, "blackbody")
+        selector.setCurrentText("O2P")
+        self.assertEqual(preview.colormap_name, "seismic")
 
     def test_tip_position_marker_tracks_physical_coordinates(self):
         self.window.show()
@@ -145,20 +218,27 @@ class ImageChannelTests(unittest.TestCase):
                 self.assertNotEqual(pixel(initial, point), pixel(outside, point))
         self.assertEqual(pixel(initial, center + QPointF(13, 13)), pixel(outside, center + QPointF(13, 13)))
 
-        preview.set_tip_position(50.4, 50.3)
+        # Move the tip by a fixed screen distance: far enough that the marker,
+        # whose ring reaches ~30 px from its centre, no longer covers the old
+        # centre whatever the canvas size; near enough to stay on the canvas.
+        target = preview._screen_to_phys(center + QPointF(45, -35))
+        self.assertTrue(canvas.contains(preview._phys_to_screen(target)))
+        preview.set_tip_position(target.x(), target.y())
         updated = image()
         new_position = preview._phys_to_screen(preview.tip_position)
         self.assertNotEqual(pixel(updated, new_position), pixel(outside, new_position))
         self.assertEqual(pixel(updated, center), pixel(outside, center))
-        self.assertEqual(preview.tip_position, QPointF(50.4, 50.3))
+        self.assertEqual(preview.tip_position, target)
+        self.assertGreater(target.x(), 50)
+        self.assertGreater(target.y(), 50)
         self.assertEqual(preview.overlays, [])
         self.assertEqual(self.window.overview_map_parameters.scanner_position_x, 50)
 
         self.window.parameter_panel.scanner_position_x.setValue(51)
-        self.assertEqual(preview.tip_position, QPointF(50.4, 50.3))
+        self.assertEqual(preview.tip_position, target)
         with self.assertRaises(ValueError):
             preview.set_tip_position(float("nan"), 50)
-        self.assertEqual(preview.tip_position, QPointF(50.4, 50.3))
+        self.assertEqual(preview.tip_position, target)
 
     def test_theme_and_accent_switch_preserves_scan_state(self):
         self._draw_reference()
@@ -235,7 +315,7 @@ class ImageChannelTests(unittest.TestCase):
                 DefaultScanParameters=SimpleNamespace(Spawn=lambda: defaults)
             )
         )
-        worker = SingleMeasurementWorker(handler, context, None, StepScanParameters())
+        worker = SingleMeasurementWorker(handler, context, StepScanParameters())
         results = []
         errors = []
         worker.measured.connect(lambda *args: results.append(args))
@@ -260,7 +340,7 @@ class ImageChannelTests(unittest.TestCase):
             Logic=SimpleNamespace(DefaultScanParameters=SimpleNamespace(Spawn=lambda: defaults))
         )
         parameters = StepScanParameters(ifg_start_pos=12)
-        worker = SingleMeasurementWorker(handler, context, None, parameters)
+        worker = SingleMeasurementWorker(handler, context, parameters)
         results, errors = [], []
         worker.measured.connect(lambda *args: results.append(args))
         worker.failed.connect(errors.append)
@@ -277,7 +357,17 @@ class ImageChannelTests(unittest.TestCase):
         window = self.window
         with patch("step_scan_app.QMessageBox.warning") as warning:
             window.get_image_button.click()
+            # Simulated measurement time with progress, then the spectrum.
+            self.assertTrue(window.simulation_running())
+            self.assertEqual(window.status_field_3.text(), "0 % \u00b7 0:03 left")
+            self.assertFalse(window.get_image_button.isEnabled())
+            self.assertEqual(window.status_field_4.text(), "Measure Single (simulated) running")
+            self.assertFalse(window.spectrum_channel_selector.isEnabled())
+            window._finish_simulated_acquisition()
         warning.assert_not_called()
+        self.assertFalse(window.simulation_running())
+        self.assertTrue(window.get_image_button.isEnabled())
+        self.assertTrue(window.status_field_3.text().startswith("Done in 0:0"))
         self.assertIsNone(window._measurement_thread)
         selector = window.spectrum_channel_selector
         self.assertTrue(selector.isEnabled())
@@ -296,6 +386,339 @@ class ImageChannelTests(unittest.TestCase):
         selector.setCurrentText("O3P")
         self.assertEqual(self._plotted()[0], "O3P")
 
+    def test_spectrum_axis_limits_tool_fixes_and_releases_axes(self):
+        window = self.window
+        window.show()
+        self.app.processEvents()
+        button = window.spectrum_limits_button
+        self.assertIs(button.parentWidget(), window.spectrum_toolbar)
+        self.assertGreater(button.y(), window.spectrum_channel_button.y())
+        window._plot_spectrum(self._fourier_result())
+        view = window.spectrum_plot.getViewBox()
+        popup = window.spectrum_limits_popup
+
+        # Opening the tool shows the current, automatic view range.
+        button.click()
+        self.app.processEvents()
+        self.assertTrue(popup.isVisible())
+        auto_x = view.viewRange()[0]
+        # Within the auto-range padding, which pyqtgraph recomputes on layout.
+        self.assertAlmostEqual(popup.min_spins["x"].value(), auto_x[0], delta=0.01 * (auto_x[1] - auto_x[0]))
+        self.assertLess(popup.min_spins["x"].value(), 500.0)
+        self.assertGreater(popup.max_spins["x"].value(), 2500.0)
+        self.assertFalse(popup.fixed_boxes["x"].isChecked())
+
+        # Editing a limit fixes that axis only.
+        popup.min_spins["x"].setValue(1000.0)
+        popup.max_spins["x"].setValue(2000.0)
+        self.assertTrue(popup.fixed_boxes["x"].isChecked())
+        self.assertEqual(window._spectrum_limits, {"x": (1000.0, 2000.0), "y": None})
+        self.assertEqual(view.viewRange()[0], [1000.0, 2000.0])
+        self.assertEqual(view.state["mouseEnabled"], [False, True])
+        self.assertTrue(view.state["autoVisibleOnly"][1])
+
+        popup.min_spins["y"].setValue(-1.0)
+        popup.max_spins["y"].setValue(10.0)
+        self.assertEqual(view.viewRange()[1], [-1.0, 10.0])
+        self.assertEqual(view.state["mouseEnabled"], [False, False])
+
+        # Limits survive a channel switch and a new measurement.
+        window.spectrum_channel_selector.setCurrentText("O1P")
+        window._plot_spectrum(self._fourier_result())
+        self.assertEqual(view.viewRange(), [[1000.0, 2000.0], [-1.0, 10.0]])
+
+        # Max at or below min is not applied.
+        popup.max_spins["y"].setValue(-5.0)
+        self.assertEqual(window._spectrum_limits["y"], (-1.0, 10.0))
+
+        # Unticking only unlocks: the view stays where it was.
+        popup.fixed_boxes["x"].setChecked(False)
+        self.app.processEvents()
+        view.updateAutoRange()
+        self.assertIsNone(window._spectrum_limits["x"])
+        self.assertEqual(view.state["mouseEnabled"], [True, False])
+        self.assertEqual(view.viewRange(), [[1000.0, 2000.0], [-1.0, 10.0]])
+        popup.fixed_boxes["y"].setChecked(False)
+        self.app.processEvents()
+        view.updateAutoRange()
+        self.assertEqual(window._spectrum_limits, {"x": None, "y": None})
+        self.assertEqual(view.state["mouseEnabled"], [True, True])
+        self.assertEqual(view.viewRange(), [[1000.0, 2000.0], [-1.0, 10.0]])
+        self.assertFalse(any(view.state["autoRange"]))
+
+        # A theme change redraws the curve but keeps the view.
+        window.theme_action.trigger()
+        view.updateAutoRange()
+        self.assertEqual(view.viewRange(), [[1000.0, 2000.0], [-1.0, 10.0]])
+
+        # Auto rescales on request...
+        popup.auto_button.click()
+        self.assertEqual(window._spectrum_limits, {"x": None, "y": None})
+        self.assertTrue(all(view.state["autoRange"]))
+        auto_x = view.viewRange()[0]
+        self.assertLess(auto_x[0], 500.0)
+        self.assertGreater(auto_x[1], 2500.0)
+        self.assertAlmostEqual(popup.min_spins["x"].value(), auto_x[0], places=2)
+
+        # ...and new data rescales unlocked axes, even after a manual zoom.
+        view.setXRange(1000.0, 1200.0, padding=0)
+        window.spectrum_channel_selector.setCurrentText("O2A")
+        view.updateAutoRange()
+        self.assertLess(view.viewRange()[0][0], 500.0)
+
+    def test_autoscale_y_locks_x_and_fits_y_to_displayed_data(self):
+        window = self.window
+        window.show()
+        self.app.processEvents()
+        wavenumber = np.linspace(0.0, 3000.0, 301)
+        spectra = {
+            "Wavenumber": wavenumber,
+            "O2A": wavenumber / 100.0,          # 0 .. 30
+            "O3A": 100.0 - wavenumber / 100.0,  # 100 .. 70
+        }
+        window._plot_spectrum({"spectra": spectra})
+        view = window.spectrum_plot.getViewBox()
+        popup = window.spectrum_limits_popup
+        window._show_spectrum_limits_popup()
+        self.app.processEvents()
+
+        # Zoom x as the mouse would, then autoscale y only.
+        view.setXRange(1000.0, 1500.0, padding=0)
+        self.app.processEvents()
+        popup.autoscale_y_button.click()
+        self.app.processEvents()
+        self.assertEqual(window._spectrum_limits, {"x": (1000.0, 1500.0), "y": None})
+        self.assertTrue(popup.fixed_boxes["x"].isChecked())
+        self.assertFalse(popup.fixed_boxes["y"].isChecked())
+        self.assertEqual(view.state["mouseEnabled"], [False, True])
+        x_range, y_range = view.viewRange()
+        self.assertEqual(x_range, [1000.0, 1500.0])
+        # O2A is 10..15 inside the window (0..30 overall); allow for padding.
+        self.assertGreater(y_range[0], 9.0)
+        self.assertLess(y_range[1], 16.0)
+        self.assertAlmostEqual(popup.min_spins["y"].value(), y_range[0], places=4)
+
+        # y keeps fitting the displayed data when the channel changes.
+        window.spectrum_channel_selector.setCurrentText("O3A")
+        view.updateAutoRange()
+        x_range, y_range = view.viewRange()
+        self.assertEqual(x_range, [1000.0, 1500.0])
+        self.assertGreater(y_range[0], 84.0)
+        self.assertLess(y_range[1], 91.0)
+
+        # A fixed y is released by Autoscale Y as well.
+        popup.min_spins["y"].setValue(0.0)
+        popup.max_spins["y"].setValue(200.0)
+        self.assertEqual(view.viewRange()[1], [0.0, 200.0])
+        popup.autoscale_y_button.click()
+        self.assertIsNone(window._spectrum_limits["y"])
+        view.updateAutoRange()
+        self.assertGreater(view.viewRange()[1][0], 84.0)
+
+    def test_recorded_sequence_loads_overview_points_and_spectra(self):
+        window = self.window
+        preview = window.image_preview
+        panel = window.parameter_panel
+        preview.overlays.append({"type": "point", "points": [QPointF(50, 50)]})
+        preview._notify_points()
+        with patch("step_scan_app.QMessageBox.warning") as warning, \
+                patch("step_scan_app.QMessageBox.information") as information:
+            self._run_sequence()
+        warning.assert_not_called()
+        information.assert_not_called()
+
+        # WL overview image, 10 x 10 um around (50, 50).
+        self.assertIn("O2A", window._image_channels)
+        self.assertEqual(window._image_channels["O2A"].shape, (200, 200))
+        measured = preview.image_parameters
+        self.assertAlmostEqual(measured.scan_area_x, 10.0)
+        self.assertAlmostEqual(measured.scanner_position_x, 50.0)
+
+        # One named point per raw NF S spectrum, in acquisition order; the
+        # previously cast point is replaced.
+        records = preview.overlay_point_records()
+        self.assertEqual(len(records), 11)
+        self.assertEqual(records[0], (53.83, 45.78, "P1_TiO2-Ta2O5-850-air-s1-dark"))
+        self.assertEqual(records[1][2], "P2_TiO2-Ta2O5-850-air-s2-bright")
+        self.assertEqual(records[-1], (49.45, 47.82, "P11_TiO2-Ta2O5-850-air-s11-dark"))
+        self.assertEqual(panel.rapid_point_count(), 11)
+        self.assertEqual(panel.rapid_point_widget(0).name(), "TiO2-Ta2O5-850-air-s1-dark")
+        self.assertIn("x = 53.8300", panel.rapid_point_widget(0).coordinates_text())
+        self.assertEqual(
+            [(p.position_x, p.position_y, p.name) for p in panel.rapid_point_parameters()],
+            records,
+        )
+
+        # Every point keeps its spectrum.
+        spectra = preview.point_spectra()
+        self.assertEqual(len(spectra), 11)
+        self.assertTrue(all(s is not None and s["O2A"].size == 1200 for s in spectra))
+        self.assertAlmostEqual(spectra[0]["O2A"][0], 0.038184643)  # s1-dark raw Spectra file
+        self.assertEqual(window.status_field_4.text(), "Recorded rapid scan: 11 spectra loaded")
+        self.assertEqual(preview.point_statuses(), ["measured"] * 11)
+
+        # The Si reference is added to the reference list (not to the map), once.
+        self.assertEqual(panel.reference_spectra_list.count(), 1)
+        self.assertEqual(panel.reference_spectrum_widget(0).name(), "TiO2-Ta2O5-SiRef")
+        self.assertEqual(panel.reference_spectrum_paths(), [SIMULATED_REFERENCE_FILE])
+        self.assertEqual(panel.selected_reference_index(), 0)
+        self.assertEqual(len(preview.overlay_point_records()), 11)
+        self._run_sequence()
+        self.assertEqual(panel.reference_spectra_list.count(), 1)
+
+    def test_selected_points_plot_their_spectra(self):
+        window = self.window
+        preview = window.image_preview
+        panel = window.parameter_panel
+        self._run_sequence()
+        spectra = preview.point_spectra()
+        items = lambda: window.spectrum_plot.getPlotItem().listDataItems()
+
+        def select(rows):
+            panel.rapid_points_list.clearSelection()
+            for row in rows:
+                panel.rapid_point_item(row).setSelected(True)
+
+        # One point: its spectrum in the first point colour, number coloured to match.
+        select([2])
+        self.assertEqual(len(items()), 1)
+        self.assertEqual(items()[0].name(), "P3_TiO2-Ta2O5-850-air-s3-bright")
+        self.assertTrue(np.array_equal(items()[0].getData()[1], spectra[2]["O2A"]))
+        self.assertEqual(items()[0].opts["pen"].color().name(), "#f97316")
+        self.assertIn("#f97316", panel.rapid_point_widget(2).index_label.styleSheet())
+        self.assertEqual(window.status_field_2.text(), "Spectrum: O2A (1 point)")
+
+        # Several points are overlaid, each in its own colour.
+        select([0, 4, 7])
+        self.assertEqual(
+            [item.name() for item in items()],
+            ["P1_TiO2-Ta2O5-850-air-s1-dark", "P5_TiO2-Ta2O5-850-air-s5-darkish", "P8_TiO2-Ta2O5-850-air-s8-dark"],
+        )
+        colors = [item.opts["pen"].color().name() for item in items()]
+        self.assertEqual(len(set(colors)), 3)
+        self.assertEqual(preview.highlighted_points, [0, 4, 7])
+        self.assertEqual(preview.highlight_colors, dict(zip((0, 4, 7), colors)))
+        self.assertEqual(panel.rapid_point_widget(2).index_label.styleSheet(), "")
+        self.assertIn(colors[1], panel.rapid_point_widget(4).index_label.styleSheet())
+        self.assertEqual(window.status_field_2.text(), "Spectrum: O2A (3 points)")
+
+        # The channel tool switches every curve.
+        window.spectrum_channel_selector.setCurrentText("O3P")
+        self.assertEqual(len(items()), 3)
+        self.assertTrue(np.array_equal(items()[1].getData()[1], spectra[4]["O3P"]))
+        self.assertEqual(window.spectrum_plot.getAxis("left").labelText, "O3P phase")
+
+        # Points without a spectrum, or an empty selection, keep the plot.
+        preview.overlays.append({"type": "point", "points": [QPointF(50, 50)]})
+        preview._notify_points()
+        select([11])
+        self.assertEqual(len(items()), 3)
+        self.assertEqual(preview.highlight_colors, {})  # default ring colour
+        panel.rapid_points_list.clearSelection()
+        self.assertEqual(len(items()), 3)
+
+        # Spectra stay with their points when another point is deleted; the
+        # point moves up to P1.
+        preview.delete_points([0])
+        select([0])
+        self.assertEqual(items()[0].name(), "P1_TiO2-Ta2O5-850-air-s2-bright")
+        self.assertTrue(np.array_equal(items()[0].getData()[1], spectra[1]["O3P"]))
+
+        # A new single measurement replaces the overlay and resets the colours.
+        self.assertEqual(preview.highlight_colors, {0: "#f97316"})
+        window._plot_spectrum(self._fourier_result())
+        self.assertEqual(preview.highlight_colors, {})
+        self.assertEqual(len(items()), 1)
+        self.assertEqual(items()[0].opts["pen"].color().name(), window.accent_color.lower())
+        self.assertEqual(panel.rapid_point_widget(0).index_label.styleSheet(), "")
+
+    def test_spectrum_colormap_tool_colours_selected_point_spectra(self):
+        window = self.window
+        window.show()
+        self.app.processEvents()
+        panel = window.parameter_panel
+        button = window.spectrum_colors_button
+        self.assertIs(button.parentWidget(), window.spectrum_toolbar)
+        self.assertGreater(button.y(), window.spectrum_limits_button.y())
+        selector = window.spectrum_colormap_selector
+        self.assertEqual(selector.currentText(), "Distinct colors")
+        self.assertIn("viridis", [selector.itemText(i) for i in range(selector.count())])
+        button.click()
+        self.app.processEvents()
+        self.assertTrue(window.spectrum_colors_popup.isVisible())
+        self.assertIs(selector.parentWidget(), window.spectrum_colors_popup)
+
+        self._run_sequence()
+        for row in (0, 4, 7):
+            panel.rapid_point_item(row).setSelected(True)
+        items = lambda: window.spectrum_plot.getPlotItem().listDataItems()
+        colors = lambda: [item.opts["pen"].color().name() for item in items()]
+        self.assertEqual(colors(), ["#f97316", "#22c55e", "#e11d48"])
+
+        # A colormap spreads the curves from its start to its end, in list
+        # order, without moving the view; the list numbers follow.
+        view = window.spectrum_plot.getViewBox()
+        view.setRange(xRange=(800.0, 1200.0), yRange=(0.0, 2.0), padding=0)
+        view_range = view.viewRange()
+        selector.setCurrentText("viridis")
+        expected = colormap_colors("viridis", 3)
+        self.assertEqual(colors(), expected)
+        self.assertEqual(expected[0], colormap_colors("viridis", 2)[0])  # colormap start
+        self.assertEqual(len(items()), 3)
+        self.assertEqual(view.viewRange(), view_range)
+        for row, color in zip((0, 4, 7), expected):
+            self.assertIn(color, panel.rapid_point_widget(row).index_label.styleSheet())
+        preview = window.image_preview
+        self.assertEqual(preview.highlight_colors, dict(zip((0, 4, 7), expected)))
+        self.app.processEvents()
+        image = preview.grab().toImage()
+        ratio = image.devicePixelRatio()
+        x, y, _ = preview.overlay_point_records()[7]
+        ring = preview._phys_to_screen(QPointF(x, y)) + QPointF(0, -8)  # top of the ring
+        drawn = image.pixelColor(round(ring.x() * ratio), round(ring.y() * ratio))
+        target = QColor(expected[2])
+        for got, want in zip(drawn.getRgb()[:3], target.getRgb()[:3]):
+            self.assertLessEqual(abs(got - want), 40)
+
+        # The colormap is kept for later selections; one point takes its middle.
+        panel.rapid_points_list.clearSelection()
+        panel.rapid_point_item(2).setSelected(True)
+        self.assertEqual(colors(), colormap_colors("viridis", 1))
+        selector.setCurrentText("Distinct colors")
+        self.assertEqual(colors(), ["#f97316"])
+
+        # A single measured spectrum keeps the accent colour.
+        selector.setCurrentText("magma")
+        window._plot_spectrum(self._fourier_result())
+        self.assertEqual(colors(), [window.accent_color.lower()])
+
+    def test_sequence_spectra_reader_filters_folders_and_files(self):
+        source = Path(__file__).resolve().parent.parent / "test_spectrumdata"
+        spectrum = next(source.glob("*s1-dark/*NF S NORM*Spectra.txt"))
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            wanted = folder / "2025 NF S point"
+            wanted.mkdir()
+            shutil.copy(spectrum, wanted / "2025 NF S point Spectra.txt")
+            shutil.copy(spectrum, wanted / "2025 NF S NORM point Spectra.txt")  # NORM is skipped
+            shutil.copy(spectrum, wanted / "2025 NF S point Interferograms.txt")
+            other = folder / "2025 WL image"
+            other.mkdir()
+            shutil.copy(spectrum, other / "2025 NF S other Spectra.txt")
+            records = read_simulated_sequence_spectra(folder)
+            self.assertEqual([r["path"].name for r in records], ["2025 NF S point Spectra.txt"])
+            self.assertEqual(records[0]["position"], (53.83, 45.78))
+            with self.assertRaises(ValueError):
+                read_simulated_sequence_spectra(other)
+
+    def test_recorded_sequence_load_failure_is_reported(self):
+        with patch("step_scan_app.SIMULATED_SEQUENCE_FOLDER", Path("missing-folder")), \
+                patch("step_scan_app.QMessageBox.warning") as warning:
+            self.assertFalse(self.window.load_recorded_sequence())
+        warning.assert_called_once()
+        self.assertEqual(self.window.status_field_4.text(), "Recorded rapid scan failed")
+        self.assertEqual(self.window.image_preview.overlays, [])
+
     def test_simulated_spectrum_load_failure_is_reported(self):
         with patch("step_scan_app.SIMULATED_SPECTRUM_FILE", "missing.txt"), \
                 patch("step_scan_app.QMessageBox.warning") as warning:
@@ -309,8 +732,12 @@ class ImageChannelTests(unittest.TestCase):
         panel.scan_area_x.setValue(3.0)
         with patch("step_scan_app.QMessageBox.warning") as warning:
             panel.scan_start_button.click()
+            self.assertEqual(self.window.status_field_3.text(), "0 % \u00b7 0:05 left")
+            self.assertFalse(panel.scan_start_button.isEnabled())
+            self.window._finish_simulated_acquisition()
         warning.assert_not_called()
         self.assertIsNone(self.window._measurement_thread)
+        self.assertTrue(panel.scan_start_button.isEnabled())
         data = self.window._image_channels
         self.assertIn("Z", data)
         self.assertEqual(data["Z"].shape, (50, 50))
@@ -336,6 +763,74 @@ class ImageChannelTests(unittest.TestCase):
         self.assertAlmostEqual(self.window.image_preview.image_parameters.scan_area_x, 1.0)
         self.assertAlmostEqual(self.window.image_preview.image_parameters.scanner_position_x, 50.0)
         self.assertIsNot(self.window.image_preview.image_parameters, self.window.overview_map_parameters)
+
+    def test_measure_buttons_only_on_rapid_scan_and_step_scan_tabs(self):
+        window = self.window
+        buttons = (window.get_image_button, window.start_sequence_button)
+        for tab, enabled in (
+            ("Overview Map", False), ("Rapid Scan", True), ("Step Scan", True), ("Overview Map", False),
+        ):
+            with self.subTest(tab=tab):
+                self._select_tab(tab)
+                self.assertEqual([button.isEnabled() for button in buttons], [enabled, enabled])
+                self.assertEqual(
+                    buttons[0].toolTip(), "" if enabled else "Available on the Rapid Scan and Step Scan tabs"
+                )
+        # A fresh window opens on the Overview tab with both disabled.
+        fresh = StepScanGui()
+        self.assertEqual(fresh.parameter_panel.active_tab_name(), "Overview Map")
+        self.assertFalse(fresh.get_image_button.isEnabled())
+        self.assertFalse(fresh.start_sequence_button.isEnabled())
+        fresh.close()
+
+        # While an acquisition runs, changing to a measuring tab does not enable them.
+        self._select_tab("Overview Map")
+        window.parameter_panel.scan_start_button.click()
+        self.assertTrue(window.simulation_running())
+        self._select_tab("Rapid Scan")
+        self.assertEqual([button.isEnabled() for button in buttons], [False, False])
+        window._finish_simulated_acquisition()
+        self.assertEqual([button.isEnabled() for button in buttons], [True, True])
+
+    def test_new_overview_clears_rapid_scan_points_and_spectra(self):
+        window = self.window
+        panel = window.parameter_panel
+        preview = window.image_preview
+        self._draw_reference()
+        reference_overlay = preview.reference_overlay
+        self._run_sequence()
+        rows = panel.rapid_point_count()
+        self.assertGreater(rows, 0)
+        panel.rapid_points_list.selectAll()
+        self.assertTrue(panel.rapid_points_add_reference_button.isEnabled())
+        self.assertTrue(window.spectrum_plot.getPlotItem().listDataItems())
+        references = panel.reference_spectrum_paths()
+        self.assertTrue(references)
+
+        with patch("step_scan_app.QMessageBox.warning") as warning:
+            panel.scan_start_button.click()
+            window._finish_simulated_acquisition()
+        warning.assert_not_called()
+        self.app.processEvents()
+
+        # Points, their states, spectra and highlights are gone; the plot is empty.
+        self.assertEqual(preview.overlay_points(), [])
+        self.assertEqual(preview.highlighted_points, [])
+        self.assertEqual(panel.rapid_point_count(), 0)
+        self.assertEqual(window.spectrum_plot.getPlotItem().listDataItems(), [])
+        self.assertEqual(window.spectrum_channel_selector.count(), 0)
+        self.assertFalse(window.spectrum_channel_selector.isEnabled())
+        self.assertFalse(panel.rapid_points_add_reference_button.isEnabled())
+        # The drift reference area and loaded reference spectra stay.
+        self.assertIs(preview.reference_overlay, reference_overlay)
+        self.assertTrue(any(overlay is reference_overlay for overlay in preview.overlays))
+        self.assertEqual(panel.reference_spectrum_paths(), references)
+        self.assertEqual(window.status_field_4.text(), "Overview Map (simulated) complete")
+
+        # New points are named from P1 again.
+        preview.overlays.append({"type": "point", "points": [QPointF(50.0, 50.0)]})
+        preview._notify_points()
+        self.assertEqual(preview.overlay_point_records()[0][2], "P1")
 
     def test_reference_start_requires_connection(self):
         self._draw_reference()
@@ -379,7 +874,7 @@ class ImageChannelTests(unittest.TestCase):
             Logic=SimpleNamespace(DefaultScanParameters=SimpleNamespace(Spawn=lambda: defaults))
         )
         worker = SingleMeasurementWorker(
-            handler, context, None, self.window.overview_map_parameters, overview=True
+            handler, context, self.window.overview_map_parameters, overview=True
         )
         results, errors = [], []
         worker.measured.connect(lambda *args: results.append(args))
@@ -421,7 +916,10 @@ class ImageChannelTests(unittest.TestCase):
         )
         defaults = SimpleNamespace(LaserSourceTargetWavelength=1.5)
         context = SimpleNamespace(
-            Logic=SimpleNamespace(DefaultScanParameters=SimpleNamespace(Spawn=lambda: defaults))
+            Logic=SimpleNamespace(
+                DefaultScanParameters=SimpleNamespace(Spawn=lambda: defaults),
+                IsApproachingSample=False, IsInContactWithSample=True,
+            )
         )
         self.window.handler = handler
         self.window.context = context
@@ -461,7 +959,7 @@ class ImageChannelTests(unittest.TestCase):
         self.assertAlmostEqual(params["Angle"], math.pi / 2)
         self.assertEqual(params["TargetMillisecondsPerPixel"], integration_time)
         self.assertEqual(params["LaserSourceTargetWavelength"], 1.5)
-        self.window.approach_sample.assert_called_once()
+        self.window.approach_sample.assert_not_called()
         measurement.wait_for_scan.assert_called_once_with()
         self.assertIs(self.window._image_channels, data)
         self.assertEqual(self.window.image_preview.image.width(), 3)
@@ -502,7 +1000,10 @@ class ImageChannelTests(unittest.TestCase):
         defaults = SimpleNamespace(LaserSourceTargetWavelength=1.5)
         self.window.handler = handler
         self.window.context = SimpleNamespace(
-            Logic=SimpleNamespace(DefaultScanParameters=SimpleNamespace(Spawn=lambda: defaults))
+            Logic=SimpleNamespace(
+                DefaultScanParameters=SimpleNamespace(Spawn=lambda: defaults),
+                IsApproachingSample=False, IsInContactWithSample=True,
+            )
         )
         self.window.approach_sample = Mock()
         self.window.connected = True
@@ -540,7 +1041,7 @@ class ImageChannelTests(unittest.TestCase):
         self.assertAlmostEqual(params["Angle"], math.pi / 2)
         self.assertEqual(params["TargetMillisecondsPerPixel"], integration_time)
         self.assertEqual(params["LaserSourceTargetWavelength"], 1.5)
-        self.window.approach_sample.assert_called_once()
+        self.window.approach_sample.assert_not_called()
         measurement.scan.assert_called_once()
         measurement.wait_for_scan.assert_called_once()
         self.assertIs(self.window._image_channels, data)
@@ -560,7 +1061,10 @@ class ImageChannelTests(unittest.TestCase):
         handler = SimpleNamespace(connected=True, scan=None)
         defaults = SimpleNamespace(LaserSourceTargetWavelength=1.5)
         context = SimpleNamespace(
-            Logic=SimpleNamespace(DefaultScanParameters=SimpleNamespace(Spawn=lambda: defaults))
+            Logic=SimpleNamespace(
+                DefaultScanParameters=SimpleNamespace(Spawn=lambda: defaults),
+                IsApproachingSample=False, IsInContactWithSample=True,
+            )
         )
         self.window.handler = handler
         self.window.context = context
@@ -579,6 +1083,16 @@ class ImageChannelTests(unittest.TestCase):
         self.assertTrue(self.window.parameter_panel.reference_start_button.isEnabled())
         self.assertTrue(self.window.parameter_panel.scan_start_button.isEnabled())
         self.assertEqual(self.window._image_channels, {})
+
+    def test_image_is_flipped_vertically_for_display_only(self):
+        preview = self.window.image_preview
+        data = np.array([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]])
+        preview.set_image_data(data, "Z")
+        # Row 0 (lowest value) is drawn at the bottom, the last row at the top.
+        top = preview.image.pixelColor(0, 0).lightness()
+        bottom = preview.image.pixelColor(0, preview.image.height() - 1).lightness()
+        self.assertGreater(top, bottom)
+        np.testing.assert_array_equal(preview.image_data, data)
 
     def test_selector_switches_images_and_replaces_old_channels(self):
         data = {"M1A": np.zeros((2, 3)), "Z": np.ones((4, 5))}
@@ -646,6 +1160,591 @@ class ImageChannelTests(unittest.TestCase):
         self.assertEqual(self.window.image_channel_selector.currentText(), "M1A")
         self.assertIs(self.window.image_preview.image, image)
 
+
+    def _reference_record(self, name="Si", amplitude=2.0, phase=0.5, wavenumber=None):
+        wavenumber = np.linspace(500.0, 2500.0, 8) if wavenumber is None else wavenumber
+        size = len(wavenumber)
+        return {
+            "name": name,
+            "spectra": {
+                "Wavenumber": wavenumber,
+                "O1A": np.full(size, amplitude),
+                "O1P": np.full(size, phase),
+            },
+            "path": Path(f"/data/{name} Spectra.txt"),
+            "source": f"{name} Spectra.txt",
+        }
+
+    def _load_references(self, *records):
+        panel = self.window.parameter_panel
+        with patch("step_scan_app.read_reference_spectrum", side_effect=list(records)):
+            return panel.load_reference_spectra([str(r["path"]) for r in records])
+
+    def test_reference_spectra_group_is_in_rapid_scan_tab(self):
+        panel = self.window.parameter_panel
+        rapid_tab = panel.tabs.widget([panel.tabs.tabText(i) for i in range(panel.tabs.count())].index("Rapid Scan"))
+        titles = [group.title() for group in rapid_tab.findChildren(type(panel.reference_spectra_list.parentWidget()))]
+        self.assertIn("Reference spectra", titles)
+        self.assertTrue(rapid_tab.isAncestorOf(panel.reference_load_button))
+        self.assertTrue(panel.reference_apply_button.isCheckable())
+        self.assertFalse(panel.reference_apply_button.isEnabled())
+        self.assertEqual(panel.reference_spectra_count.text(), "0 spectra")
+
+    def test_loading_reference_spectrum_file_lists_it_without_map_points(self):
+        panel = self.window.parameter_panel
+        path = next(SIMULATED_SEQUENCE_FOLDER.glob("*s1-dark/*NF S NORM*Spectra.txt"))
+        self.assertEqual(panel.load_reference_spectra([str(path)]), 1)
+        self.assertEqual(panel.reference_spectra_list.count(), 1)
+        self.assertEqual(panel.reference_spectra_count.text(), "1 spectrum")
+        record = panel.selected_reference_spectrum()
+        self.assertIn("O2A", record["spectra"])
+        self.assertEqual(panel.reference_spectrum_widget(0).coordinates_text(), path.name)
+        self.assertTrue(panel.reference_apply_button.isEnabled())
+        self.assertEqual(self.window.image_preview.overlay_points(), [])
+        self.assertEqual(panel.rapid_point_count(), 0)
+
+    def test_unreadable_reference_file_is_reported(self):
+        panel = self.window.parameter_panel
+        with patch("step_scan_app.read_reference_spectrum", side_effect=ValueError("bad file")), \
+                patch("step_scan_app.QMessageBox.warning") as warning:
+            self.assertEqual(panel.load_reference_spectra(["/data/broken.txt"]), 0)
+        warning.assert_called_once()
+        self.assertEqual(panel.reference_spectra_list.count(), 0)
+
+    def test_apply_normalizes_amplitude_and_phase_with_pysnom(self):
+        window = self.window
+        panel = window.parameter_panel
+        result = self._fourier_result(channels=("O1A", "O1P"))
+        result["spectra"]["O1A"] = np.full(8, 6.0)
+        result["spectra"]["O1P"] = np.full(8, 3.0)
+        window._plot_spectrum(result)
+        self._load_references(self._reference_record(amplitude=2.0, phase=0.5))
+        window.spectrum_channel_selector.setCurrentText("O1A")
+        np.testing.assert_allclose(self._plotted()[2], 6.0)
+
+        panel.reference_apply_button.click()
+        self.assertTrue(panel.reference_apply_button.isChecked())
+        np.testing.assert_allclose(self._plotted()[2], 3.0)
+        self.assertIn("/ reference", window.spectrum_plot.getAxis("left").labelText)
+
+        window.spectrum_channel_selector.setCurrentText("O1P")
+        np.testing.assert_allclose(self._plotted()[2], 2.5)
+        self.assertEqual(window.spectrum_plot.getAxis("left").labelUnits, "rad")
+
+        panel.reference_apply_button.click()
+        np.testing.assert_allclose(self._plotted()[2], 3.0)
+
+    def test_phase_normalization_wraps_like_pysnom(self):
+        window = self.window
+        result = self._fourier_result(channels=("O1P",))
+        result["spectra"]["O1P"] = np.full(8, 3.0)
+        window._plot_spectrum(result)
+        self._load_references(self._reference_record(phase=-3.0))
+        window.parameter_panel.reference_apply_button.click()
+        np.testing.assert_allclose(self._plotted()[2], 6.0 - 2 * np.pi)
+
+    def test_reference_on_other_axis_is_interpolated(self):
+        window = self.window
+        result = self._fourier_result(channels=("O1A",))
+        result["spectra"]["O1A"] = np.full(8, 4.0)
+        window._plot_spectrum(result)
+        reference = self._reference_record(amplitude=1.0, wavenumber=np.linspace(400.0, 2600.0, 20))
+        reference["spectra"]["O1A"] = reference["spectra"]["Wavenumber"] / 1000.0
+        self._load_references(reference)
+        window.parameter_panel.reference_apply_button.click()
+        _, x, y = self._plotted()
+        np.testing.assert_allclose(y, 4.0 / (x / 1000.0))
+
+    def test_switching_selected_reference_renormalizes(self):
+        window = self.window
+        panel = window.parameter_panel
+        result = self._fourier_result(channels=("O1A",))
+        result["spectra"]["O1A"] = np.full(8, 8.0)
+        window._plot_spectrum(result)
+        self._load_references(self._reference_record("a", amplitude=2.0), self._reference_record("b", amplitude=4.0))
+        self.assertEqual(panel.selected_reference_index(), 1)
+        panel.reference_apply_button.click()
+        np.testing.assert_allclose(self._plotted()[2], 2.0)
+        panel.reference_spectra_list.setCurrentRow(0)
+        np.testing.assert_allclose(self._plotted()[2], 4.0)
+
+    def test_channel_missing_from_reference_is_shown_raw(self):
+        window = self.window
+        result = self._fourier_result(channels=("O1A", "O3A"))
+        window._plot_spectrum(result)
+        self._load_references(self._reference_record(amplitude=5.0))
+        window.parameter_panel.reference_apply_button.click()
+        window.spectrum_channel_selector.setCurrentText("O3A")
+        np.testing.assert_allclose(self._plotted()[2], 2.0)
+        self.assertNotIn("/ reference", window.spectrum_plot.getAxis("left").labelText)
+
+    def test_deleting_references_renumbers_and_releases_apply(self):
+        panel = self.window.parameter_panel
+        self._load_references(self._reference_record("a"), self._reference_record("b"))
+        panel.reference_spectrum_widget(0).delete_button.click()
+        self.assertEqual(panel.reference_spectra_list.count(), 1)
+        self.assertEqual(panel.reference_spectrum_widget(0).index_label.text(), "1")
+        self.assertEqual(panel.reference_spectrum_widget(0).name(), "b")
+        panel.reference_spectra_list.setCurrentRow(0)
+        panel.reference_apply_button.click()
+        panel.delete_selected_reference_spectrum()
+        self.assertEqual(panel.reference_spectra_count.text(), "0 spectra")
+        self.assertFalse(panel.reference_apply_button.isChecked())
+        self.assertFalse(panel.reference_apply_button.isEnabled())
+        self.assertIsNone(panel.active_reference_spectrum())
+
+    def test_add_selected_point_spectra_to_references(self):
+        window = self.window
+        panel = window.parameter_panel
+        button = panel.rapid_points_add_reference_button
+        self.assertFalse(button.isEnabled())
+        self._run_sequence()
+        self.assertEqual(panel.reference_spectra_list.count(), 1)  # Si reference
+        self.assertFalse(button.isEnabled())
+
+        panel.rapid_point_item(0).setSelected(True)
+        panel.rapid_point_item(2).setSelected(True)
+        self.assertTrue(button.isEnabled())
+        button.click()
+
+        self.assertEqual(panel.reference_spectra_list.count(), 3)
+        self.assertEqual(panel.reference_spectra_count.text(), "3 spectra")
+        self.assertEqual(panel.reference_spectrum_widget(1).name(), "P1_TiO2-Ta2O5-850-air-s1-dark")
+        self.assertEqual(panel.reference_spectrum_widget(2).name(), "P3_TiO2-Ta2O5-850-air-s3-bright")
+        self.assertIn("Point 1", panel.reference_spectrum_widget(1).coordinates_text())
+        self.assertEqual(panel.selected_reference_index(), 2)
+        # Only file references count as loaded files.
+        self.assertEqual(panel.reference_spectrum_paths(), [SIMULATED_REFERENCE_FILE])
+        self.assertEqual(window.status_field_4.text(), "Added 2 point spectra to the references")
+
+        # The reference is a copy: it normalizes the point's own spectrum to 1.
+        point = window.image_preview.point_spectra()[2]
+        reference = panel.selected_reference_spectrum()["spectra"]
+        self.assertIsNot(reference["O2A"], point["O2A"])
+        np.testing.assert_array_equal(reference["O2A"], point["O2A"])
+        panel.rapid_points_list.clearSelection()
+        panel.rapid_point_item(2).setSelected(True)
+        window.spectrum_channel_selector.setCurrentText("O2A")
+        panel.reference_apply_button.click()
+        y = self._plotted()[2]
+        np.testing.assert_allclose(y[np.isfinite(y)], 1.0)
+
+    def test_add_to_references_is_disabled_for_points_without_spectra(self):
+        window = self.window
+        panel = window.parameter_panel
+        preview = window.image_preview
+        preview.overlays.append({"type": "point", "points": [QPointF(50.0, 50.0)]})
+        preview._notify_points()
+        panel.rapid_point_item(0).setSelected(True)
+        self.assertFalse(panel.rapid_points_add_reference_button.isEnabled())
+        window._add_point_spectra_to_references([0])
+        self.assertEqual(panel.reference_spectra_list.count(), 0)
+
+    def test_point_rows_show_measurement_status_icons(self):
+        preview = self.window.image_preview
+        panel = self.window.parameter_panel
+        preview.overlays.append({"type": "point", "points": [QPointF(50.0, 50.0)]})
+        preview.overlays.append({
+            "type": "point", "points": [QPointF(51.0, 50.0)], "spectra": {0: {"O2A": np.ones(4)}},
+        })
+        preview._notify_points()
+        self.assertEqual(preview.point_statuses(), ["pending", "measured"])
+        self.assertEqual([panel.point_status(row) for row in range(2)], ["pending", "measured"])
+        widget = panel.rapid_point_widget(0)
+        self.assertEqual(widget.status_label.toolTip(), "Not measured")
+        self.assertFalse(widget.status_label.pixmap().isNull())
+
+        self.assertTrue(preview.set_point_state(preview.overlays[0], 0, "measuring"))
+        self.assertEqual(panel.point_status(0), "measuring")
+        self.assertEqual(widget.status_label.toolTip(), "Measuring")
+        # The icons are coloured: blue hourglass, green check.
+        def dominant(status):
+            image = point_status_pixmap(status).toImage()
+            colors = [image.pixelColor(x, y) for x in range(image.width()) for y in range(image.height())]
+            opaque = [c for c in colors if c.alpha() > 200]
+            return max(("red", "green", "blue"), key=lambda ch: sum(getattr(c, ch)() for c in opaque))
+        self.assertEqual(dominant("measuring"), "blue")
+        self.assertEqual(dominant("measured"), "green")
+
+    def test_measured_points_are_locked_and_checked_on_the_image(self):
+        window = self.window
+        window.show()
+        self.app.processEvents()
+        preview = window.image_preview
+        preview.set_overlay_editing_enabled(True)
+        point = {"type": "point", "points": [QPointF(50.0, 50.0)]}
+        line = {"type": "line", "points": [QPointF(48.5, 48.8), QPointF(51.5, 48.8)], "spacing": 1.0}
+        preview.overlays.extend([point, line])
+        preview._notify_points()
+
+        def drag(phys, by):
+            start = preview._phys_to_screen(phys).toPoint()
+            QTest.mousePress(preview, Qt.LeftButton, pos=start)
+            QTest.mouseMove(preview, start + by)
+            QTest.mouseRelease(preview, Qt.LeftButton, pos=start + by)
+
+        def checks_at(phys):
+            image = preview.grab().toImage()
+            ratio = image.devicePixelRatio()
+            center = preview._phys_to_screen(phys) + QPointF(8.0, -8.0)
+            return sum(
+                1
+                for dx in range(-4, 5)
+                for dy in range(-4, 5)
+                if (lambda c: c.green() > 150 and c.green() > c.red() + 60)(
+                    image.pixelColor(int((center.x() + dx) * ratio), int((center.y() + dy) * ratio))
+                )
+            )
+
+        offset = type(preview._phys_to_screen(QPointF(0, 0)).toPoint())(25, 0)
+        self.assertFalse(preview.overlay_locked(point))
+        drag(QPointF(50.0, 50.0), offset)
+        moved = QPointF(point["points"][0])
+        self.assertGreater(moved.x(), 50.0)
+        self.assertEqual(checks_at(moved), 0)
+
+        # Measured: the point cannot be dragged, has no handles and shows a check.
+        preview.set_point_state(point, 0, "measured", {"O2A": np.ones(4)})
+        self.assertTrue(preview.overlay_locked(point))
+        drag(moved, offset)
+        self.assertEqual(point["points"][0], moved)
+        self.assertGreater(checks_at(moved), 0)
+
+        # One point of a line being measured locks the whole line.
+        preview.set_point_state(line, 1, "measuring")
+        self.assertTrue(preview.overlay_locked(line))
+        original = list(line["points"])
+        drag(original[1], offset)
+        drag(QPointF(50.0, 48.8), offset)
+        self.assertEqual(line["points"], original)
+        with patch.object(preview, "_show_spacing_dialog") as dialog:
+            QTest.mouseDClick(preview, Qt.LeftButton, pos=preview._phys_to_screen(QPointF(50.0, 48.8)).toPoint())
+        dialog.assert_not_called()
+        self.assertEqual(checks_at(QPointF(49.5, 48.8)), 0)
+        preview.set_point_state(line, 1, "measured", {"O2A": np.ones(4)})
+        self.assertGreater(checks_at(QPointF(49.5, 48.8)), 0)
+        self.assertEqual(checks_at(QPointF(48.5, 48.8)), 0)
+
+        # Locked points can still be deleted.
+        preview.delete_points([0])
+        self.assertFalse(any(overlay is point for overlay in preview.overlays))
+
+    def test_spacing_dialog_shows_its_values(self):
+        from PySide6.QtWidgets import QDialog, QDoubleSpinBox
+
+        window = self.window
+        window.show()
+        self.app.processEvents()
+        preview = window.image_preview
+        seen = {}
+
+        def fake_exec(dialog):
+            dialog.show()
+            self.app.processEvents()
+            spins = [
+                spin for spin in dialog.findChildren(QDoubleSpinBox)
+                if spin.accessibleName() in ("spacing", "dx", "dy")
+            ]
+            seen["values"] = [spin.text() for spin in spins]
+            # The text area is wide enough to show the number.
+            seen["widths"] = [spin.lineEdit().width() for spin in dialog.findChildren(QDoubleSpinBox)]
+            seen["count"] = dialog.findChild(QLabel, "spacingCount").text()
+            spins[0].setValue(500.0)
+            seen["after"] = dialog.findChild(QLabel, "spacingCount").text()
+            return QDialog.Accepted
+
+        for overlay, values, count, after in (
+            ({"type": "line", "points": [QPointF(49.0, 50.0), QPointF(51.0, 50.0)], "spacing": 1.0},
+             ["1000.0 nm"], "3 points", "5 points"),
+            ({"type": "rectangle", "points": [QPointF(49.0, 49.0), QPointF(51.0, 50.0)],
+              "spacing_x": 1.0, "spacing_y": 0.5},
+             ["1000.0 nm", "500.0 nm"], "9 points", "15 points"),
+        ):
+            with self.subTest(kind=overlay["type"]), patch.object(QDialog, "exec", fake_exec):
+                preview.overlays.append(overlay)
+                preview._show_spacing_dialog(overlay, QPointF(100.0, 100.0))
+                self.assertEqual(seen["values"], values)
+                self.assertTrue(all(width > 60 for width in seen["widths"]), seen["widths"])
+                self.assertEqual(seen["count"], count)
+                self.assertEqual(seen["after"], after)
+                self.assertAlmostEqual(overlay.get("spacing", overlay.get("spacing_x")), 0.5)
+
+    def test_line_dialog_sets_length_and_angle(self):
+        from PySide6.QtWidgets import QDialog, QDoubleSpinBox
+
+        preview = self.window.image_preview
+
+        def line():
+            overlay = {
+                "type": "line", "points": [QPointF(49.0, 49.0), QPointF(51.0, 50.5)], "spacing": 0.5,
+                "excluded": {1},
+            }
+            preview.overlays.append(overlay)
+            return overlay
+
+        def run(overlay, edits, result):
+            def fake_exec(dialog):
+                spins = {spin.accessibleName(): spin for spin in dialog.findChildren(QDoubleSpinBox)}
+                fake_exec.shown = {name: spin.text() for name, spin in spins.items()}
+                before = (list(overlay["points"]), overlay.get("spacing"), overlay.get("excluded"))
+                for name, value in edits.items():
+                    spins[name].setValue(value)
+                # Nothing is cast on the image until the edit is accepted.
+                self.assertEqual(
+                    (list(overlay["points"]), overlay.get("spacing"), overlay.get("excluded")), before
+                )
+                fake_exec.count = dialog.findChild(QLabel, "spacingCount").text()
+                return result
+            with patch.object(QDialog, "exec", fake_exec):
+                preview._show_spacing_dialog(overlay, QPointF(0.0, 0.0))
+            return fake_exec.shown, fake_exec.count
+
+        # The fields show the drawn line: 2.5 um long at atan(1.5 / 2).
+        overlay = line()
+        shown, count = run(overlay, {}, QDialog.Accepted)
+        self.assertEqual(shown, {"length": "2.500 um", "angle": "36.9\u00b0", "spacing": "500.0 nm"})
+        self.assertEqual(count, "5 points")  # 6 on the grid, one deleted
+        # OK without edits keeps the exact end point and the deleted point.
+        self.assertEqual(overlay["points"][1], QPointF(51.0, 50.5))
+        self.assertEqual(overlay["excluded"], {1})
+
+        # Length and angle move the end point around the fixed start.
+        # The dialog counts the points of the edited line before OK.
+        _, count = run(overlay, {"length": 3.0, "angle": 90.0}, QDialog.Accepted)
+        self.assertEqual(count, "7 points")
+        start, end = overlay["points"]
+        self.assertEqual(start, QPointF(49.0, 49.0))
+        self.assertAlmostEqual(end.x(), 49.0)
+        self.assertAlmostEqual(end.y(), 52.0)
+        self.assertNotIn("excluded", overlay)
+        self.assertEqual(len(preview._generated_points(overlay)), 7)
+
+        run(overlay, {"angle": -135.0}, QDialog.Accepted)
+        end = overlay["points"][1]
+        self.assertAlmostEqual(end.x(), 49.0 - 3.0 / math.sqrt(2))
+        self.assertAlmostEqual(end.y(), 49.0 - 3.0 / math.sqrt(2))
+
+        # Cancel puts the line back as it was.
+        overlay = line()
+        run(overlay, {"length": 1.0, "angle": 0.0, "spacing": 100.0}, QDialog.Rejected)
+        self.assertEqual(overlay["points"], [QPointF(49.0, 49.0), QPointF(51.0, 50.5)])
+        self.assertEqual(overlay["spacing"], 0.5)
+        self.assertEqual(overlay["excluded"], {1})
+
+    def test_point_measured_mid_drag_returns_to_its_place(self):
+        window = self.window
+        window.show()
+        self.app.processEvents()
+        preview = window.image_preview
+        preview.set_overlay_editing_enabled(True)
+        point = {"type": "point", "points": [QPointF(50.0, 50.0)]}
+        preview.overlays.append(point)
+        start = preview._phys_to_screen(QPointF(50.0, 50.0)).toPoint()
+        QTest.mousePress(preview, Qt.LeftButton, pos=start)
+        QTest.mouseMove(preview, start + type(start)(25, 0))
+        self.assertNotEqual(point["points"][0], QPointF(50.0, 50.0))
+        preview.set_point_state(point, 0, "measuring")
+        self.assertEqual(point["points"][0], QPointF(50.0, 50.0))
+        QTest.mouseMove(preview, start + type(start)(40, 0))
+        QTest.mouseRelease(preview, Qt.LeftButton, pos=start + type(start)(40, 0))
+        self.assertEqual(point["points"][0], QPointF(50.0, 50.0))
+
+    def test_progress_text_formatting(self):
+        self.assertEqual(format_duration(0), "0:00")
+        self.assertEqual(format_duration(194.2), "3:15")
+        self.assertEqual(format_duration(3725), "1:02:05")
+        self.assertEqual(format_progress(0.42, 195), "42 % \u00b7 3:15 left")
+        self.assertEqual(format_progress(0.5, None), "50 %")
+        self.assertEqual(format_progress(1.3, -2), "100 % \u00b7 0:00 left")
+
+    def test_real_measurement_shows_scan_progress_instead_of_integration_time(self):
+        window = self.window
+        window._show_measurement_progress(0.42, 195.0)
+        self.assertEqual(window.status_field_3.text(), "42 % \u00b7 3:15 left")
+        window._show_measurement_progress(0.1, None)
+        self.assertEqual(window.status_field_3.text(), "10 %")
+
+    def test_measurement_worker_monitors_progress_while_waiting(self):
+        from step_scan_app import SingleMeasurementWorker
+        measurement = Mock()
+        measurement.__enter__ = Mock(return_value=measurement)
+        measurement.__exit__ = Mock(return_value=False)
+        measurement.is_completed = True
+        measurement.data = {"Z": np.zeros((2, 2))}
+        context = SimpleNamespace(
+            Logic=SimpleNamespace(DefaultScanParameters=SimpleNamespace(
+                Spawn=lambda: SimpleNamespace(LaserSourceTargetWavelength=1.5)
+            ))
+        )
+        handler = SimpleNamespace(connected=True, scan=None)
+        worker = SingleMeasurementWorker(handler, context, StepScanParameters(), overview=True)
+        events = []
+        monitor = Mock()
+        monitor.return_value.__enter__ = Mock(side_effect=lambda: events.append("monitor"))
+        monitor.return_value.__exit__ = Mock(side_effect=lambda *a: events.append("done") or False)
+        measurement.wait_for_scan.side_effect = lambda: events.append("wait")
+        with patch("step_scan_app.CustomWhiteLightScan", return_value=measurement), \
+                patch("step_scan_app.ScanProgressMonitor", monitor):
+            worker.run()
+        self.assertEqual(events, ["monitor", "wait", "done"])
+        self.assertIs(monitor.call_args.args[0], measurement)
+        self.assertIs(monitor.call_args.args[1], context)
+
+    def test_phase_rotation_tool_opens_popup_from_spectrum_toolbar(self):
+        window = self.window
+        window.show()
+        self.app.processEvents()
+        button = window.phase_rotation_button
+        self.assertIs(button.parentWidget(), window.spectrum_toolbar)
+        self.assertGreater(button.y(), window.spectrum_colors_button.y())
+        popup = window.phase_rotation_popup
+        button.click()
+        self.app.processEvents()
+        self.assertTrue(popup.isVisible())
+        self.assertFalse(button.isChecked())
+        self.assertFalse(popup.is_enabled())
+        self.assertEqual(popup.parameters(), {"degree": 0.0, "wn_ref": 1000.0, "constant_shift": False})
+
+        # Editing a parameter switches the rotation on; constant shift disables wn_ref.
+        popup.degree_spin.setValue(45.0)
+        self.assertTrue(popup.is_enabled())
+        self.assertTrue(button.isChecked())
+        popup.constant_box.setChecked(True)
+        self.assertFalse(popup.wn_ref_spin.isEnabled())
+        self.assertEqual(popup.parameters(), {"degree": 45.0, "wn_ref": 1000.0, "constant_shift": True})
+        popup.enabled_box.setChecked(False)
+        self.assertFalse(button.isChecked())
+
+    def _phase_result(self):
+        result = self._fourier_result(channels=("O1A", "O1P"))
+        result["spectra"]["O1A"] = np.full(8, 3.0)
+        result["spectra"]["O1P"] = np.full(8, 0.5)
+        return result
+
+    def test_phase_rotation_rotates_phase_channels_with_pysnom(self):
+        window = self.window
+        popup = window.phase_rotation_popup
+        window._plot_spectrum(self._phase_result())
+        window.spectrum_channel_selector.setCurrentText("O1P")
+        wavenumber = np.linspace(500.0, 2500.0, 8)
+
+        # Linear with wavenumber: 90 degrees at 1000 cm-1.
+        popup.wn_ref_spin.setValue(1000.0)
+        popup.degree_spin.setValue(90.0)
+        expected = np.angle(np.exp(1j * (0.5 + wavenumber * np.pi / 2 / 1000.0)))
+        np.testing.assert_allclose(self._plotted()[2], expected)
+        self.assertIn("rotated", window.spectrum_plot.getAxis("left").labelText)
+        self.assertEqual(window.status_field_4.text(), "Phase rotated 90\u00b0 at 1000 cm\u207b\u00b9")
+
+        # Constant shift: 90 degrees everywhere.
+        popup.constant_box.setChecked(True)
+        np.testing.assert_allclose(self._plotted()[2], 0.5 + np.pi / 2)
+        self.assertEqual(window.status_field_4.text(), "Phase rotated 90\u00b0 constant")
+
+        # Amplitude channels are left alone.
+        window.spectrum_channel_selector.setCurrentText("O1A")
+        np.testing.assert_allclose(self._plotted()[2], 3.0)
+        self.assertNotIn("rotated", window.spectrum_plot.getAxis("left").labelText)
+
+        window.spectrum_channel_selector.setCurrentText("O1P")
+        popup.enabled_box.setChecked(False)
+        np.testing.assert_allclose(self._plotted()[2], 0.5)
+        self.assertEqual(window.status_field_4.text(), "Phase rotation off")
+
+    def test_phase_rotation_follows_reference_normalization(self):
+        window = self.window
+        window._plot_spectrum(self._phase_result())
+        window.spectrum_channel_selector.setCurrentText("O1P")
+        self._load_references(self._reference_record(phase=0.2))
+        window.parameter_panel.reference_apply_button.click()
+        popup = window.phase_rotation_popup
+        popup.constant_box.setChecked(True)
+        popup.degree_spin.setValue(-30.0)
+        np.testing.assert_allclose(self._plotted()[2], 0.3 - np.pi / 6)
+        self.assertIn("/ reference, rotated", window.spectrum_plot.getAxis("left").labelText)
+
+    def test_tip_state_field_follows_connection_live(self):
+        window = self.window
+        bar_fields = [w for w in window.statusBar().findChildren(QLabel) if w.frameShape()]
+        self.assertIn(window.tip_status, bar_fields)
+        self.assertEqual(window.tip_status.text(), "Tip: \u2014")
+
+        logic = SimpleNamespace(IsApproachingSample=False, IsInContactWithSample=False)
+        context = SimpleNamespace(Logic=logic)
+        window._connection_succeeded(Mock(), context, None, None, None)
+
+        def wait(state):
+            deadline = time.monotonic() + 3
+            while window.tip_state != state and time.monotonic() < deadline:
+                QTest.qWait(10)
+            return window.tip_state == state
+        try:
+            self.assertTrue(wait("retracted"))
+            self.assertIn("Retracted", window.tip_status.text())
+            logic.IsApproachingSample = True
+            self.assertTrue(wait("approaching"))
+            self.assertIn("Approaching", window.tip_status.text())
+            logic.IsApproachingSample = False
+            logic.IsInContactWithSample = True
+            self.assertTrue(wait("contact"))
+            self.assertIn("In contact", window.tip_status.text())
+            self.assertIn("#22c55e", window.tip_status.text())
+        finally:
+            window._clear_connection_state()
+        self.assertIsNone(window._tip_monitor)
+        self.assertEqual(window.tip_status.text(), "Tip: \u2014")
+
+    def test_offline_acquisition_does_not_approach(self):
+        window = self.window
+        window.get_image_button.click()
+        self.assertIsNone(window.tip_state)
+        self.assertEqual(window.tip_status.text(), "Tip: \u2014")
+        window._finish_simulated_acquisition()
+
+    def _connect_with_tip(self, approaching=False, contact=False):
+        logic = SimpleNamespace(
+            IsApproachingSample=approaching, IsInContactWithSample=contact,
+            DefaultScanParameters=SimpleNamespace(
+                Spawn=lambda: SimpleNamespace(LaserSourceTargetWavelength=1.5)
+            ),
+        )
+        self.window.handler = SimpleNamespace(connected=True, scan=None)
+        self.window.context = SimpleNamespace(Logic=logic)
+        self.window.approach_sample = Mock()
+        self.window.connected = True
+        self.addCleanup(setattr, self.window, "connected", False)
+
+    def test_measurements_out_of_contact_show_error_and_do_not_start(self):
+        window = self._connect_with_tip() or self.window
+        self._draw_reference()
+        panel = window.parameter_panel
+        for name, start in (
+            ("Overview Map", panel.scan_start_button.click),
+            ("Reference", panel.reference_start_button.click),
+            ("Measure Single", window.get_image),
+        ):
+            with self.subTest(measurement=name), \
+                 patch("step_scan_app.QMessageBox.critical") as critical, \
+                 patch("step_scan_app.SingleMeasurementWorker") as worker:
+                start()
+                critical.assert_called_once()
+                self.assertTrue(critical.call_args.args[1].startswith(name))
+                self.assertIn("out of contact", critical.call_args.args[2])
+                self.assertIn("Approach the sample", critical.call_args.args[2])
+                worker.assert_not_called()
+                self.assertIsNone(window._measurement_thread)
+                self.assertEqual(window.status_field_4.text(), "Tip out of contact")
+                self.assertEqual(window.tip_state, "retracted")
+        window.approach_sample.assert_not_called()
+
+    def test_measurement_while_approaching_asks_to_wait(self):
+        self._connect_with_tip(approaching=True)
+        with patch("step_scan_app.QMessageBox.critical") as critical, \
+             patch("step_scan_app.SingleMeasurementWorker") as worker:
+            self.window.parameter_panel.scan_start_button.click()
+        self.assertIn("still approaching", critical.call_args.args[2])
+        worker.assert_not_called()
+        self.window.approach_sample.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

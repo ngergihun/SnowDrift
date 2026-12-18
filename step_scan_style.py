@@ -113,7 +113,7 @@ QDoubleSpinBox, QSpinBox, QComboBox, QLineEdit {
     selection-background-color: $accent;
     selection-color: #ffffff;
 }
-QListWidget {
+QListWidget, QTreeWidget {
     border: 1px solid $input_border;
     border-radius: 3px;
     background-color: $input;
@@ -121,15 +121,41 @@ QListWidget {
     selection-background-color: $accent;
     selection-color: #ffffff;
 }
-QListWidget#rapidPointsList::item {
+QTreeWidget#rapidPointsList::item,
+QListWidget#referenceSpectraList::item {
     border-bottom: 1px solid $card_border;
 }
-QListWidget#rapidPointsList::item:selected {
+QTreeWidget#rapidPointsList::item:selected,
+QListWidget#referenceSpectraList::item:selected {
     background-color: $accent_container;
+}
+QTreeWidget#rapidPointsList::branch {
+    background-color: transparent;
+    border-bottom: 1px solid $card_border;
+}
+QTreeWidget#rapidPointsList::branch:selected {
+    background-color: $accent_container;
+}
+QLineEdit#linescanName {
+    min-height: 18px;
+    padding: 1px 6px;
+    font-weight: 600;
+}
+QToolButton#linescanToggle {
+    border: none;
+    background-color: transparent;
+    color: $muted;
 }
 QLabel#pointIndex {
     color: $muted;
     font-weight: 600;
+}
+QLabel#pointPrefix {
+    color: $text;
+    font-weight: 600;
+}
+QLabel#fieldInfo {
+    color: $muted;
 }
 QLabel#pointCoordinates {
     color: $muted;
@@ -138,6 +164,10 @@ QLabel#pointCoordinates {
 QLineEdit#pointName {
     min-height: 18px;
     padding: 1px 6px;
+}
+QLineEdit#pointName[readOnly="true"] {
+    border: 1px solid transparent;
+    background-color: transparent;
 }
 QToolButton#pointDeleteButton {
     border: none;
@@ -176,6 +206,11 @@ QPushButton:hover {
 }
 QPushButton:pressed {
     background-color: $button_pressed;
+}
+QPushButton:checked {
+    background-color: $accent;
+    color: #ffffff;
+    border-color: $accent;
 }
 QPushButton:disabled {
     background-color: $disabled_background;

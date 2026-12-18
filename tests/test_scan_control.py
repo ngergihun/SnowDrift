@@ -2,12 +2,16 @@ import asyncio
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
-from scan_control import CustomWhiteLightScan, neaSNOM
+from scan_control import (
+    CustomWhiteLightScan, ScanProgressMonitor, TipStateMonitor, interferometer_range, neaSNOM,
+    read_tip_state,
+)
 from step_scan_app import InstrumentConnectionWorker, InstrumentDisconnectWorker
 
 
@@ -380,6 +384,154 @@ class CustomWhiteLightScanTests(unittest.TestCase):
         with self.assertRaisesRegex(TimeoutError, "may still be running"):
             asyncio.run(self.scan.await_async(timeout=0.01))
 
+
+class ScanProgressMonitorTests(unittest.TestCase):
+    def _context(self, progress):
+        return SimpleNamespace(Microscope=SimpleNamespace(Py=SimpleNamespace(RouteProgress=progress)))
+
+    def test_progress_and_remaining_time_from_scan_duration(self):
+        measurement = SimpleNamespace(is_scanning=True, duration=200.0)
+        monitor = ScanProgressMonitor(measurement, self._context(0.25), Mock())
+        self.assertEqual(monitor.read(), (0.25, 150.0))
+
+    def test_duration_falls_back_to_scan_parameters(self):
+        measurement = SimpleNamespace(
+            is_scanning=True,
+            scanparameters=SimpleNamespace(Duration=SimpleNamespace(TotalSeconds=40.0)),
+        )
+        monitor = ScanProgressMonitor(measurement, self._context(0.5), Mock())
+        self.assertEqual(monitor.read(), (0.5, 20.0))
+
+    def test_remaining_time_is_extrapolated_without_duration(self):
+        measurement = SimpleNamespace(is_scanning=True)
+        monitor = ScanProgressMonitor(measurement, self._context(0.0), Mock())
+        with patch("scan_control.monotonic", return_value=10.0):
+            self.assertEqual(monitor.read(), (0.0, None))
+        monitor._context = self._context(0.25)
+        with patch("scan_control.monotonic", return_value=40.0):
+            self.assertEqual(monitor.read(), (0.25, 90.0))
+
+    def test_nothing_is_reported_before_the_scan_runs(self):
+        measurement = SimpleNamespace(is_scanning=False, duration=10.0)
+        monitor = ScanProgressMonitor(measurement, self._context(1.0), Mock())
+        self.assertIsNone(monitor.read())
+
+    def test_reports_from_background_thread_and_ignores_errors(self):
+        measurement = SimpleNamespace(is_scanning=True, duration=10.0)
+        reports = []
+        with ScanProgressMonitor(measurement, self._context(0.5), lambda *a: reports.append(a), interval=0.01):
+            deadline = time.monotonic() + 2
+            while not reports and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(reports[0], (0.5, 5.0))
+        count = len(reports)
+        time.sleep(0.05)
+        self.assertEqual(len(reports), count)  # stopped on exit
+
+        broken = ScanProgressMonitor(measurement, SimpleNamespace(), Mock(), interval=0.01)
+        with broken:
+            time.sleep(0.05)
+        broken._callback.assert_not_called()
+
+class InterferometerRangeTests(unittest.TestCase):
+    def test_low_and_high_are_center_minus_and_plus_half_the_distance(self):
+        self.assertEqual(interferometer_range(400, 800), (0.0, 800.0))
+        self.assertEqual(interferometer_range(500, 300), (350.0, 650.0))
+        self.assertEqual(interferometer_range(123.5, 0), (123.5, 123.5))
+
+    def test_ends_are_kept_within_the_mirror_travel(self):
+        self.assertEqual(interferometer_range(600, 800), (200.0, 800.0))
+        self.assertEqual(interferometer_range(100, 400), (0.0, 300.0))
+        self.assertEqual(interferometer_range(400, 1024), (0.0, 800.0))
+
+    def test_invalid_values_raise(self):
+        for center, distance in ((400, -1), (float("nan"), 10), (400, float("inf"))):
+            with self.subTest(center=center, distance=distance):
+                with self.assertRaises(ValueError):
+                    interferometer_range(center, distance)
+
+    def test_fourier_scan_uses_low_and_high_of_the_range(self):
+        from step_scan_app import SingleMeasurementWorker, StepScanParameters
+
+        shared = ModuleType("Nea.Client.SharedDefinitions")
+        shared.Range = SimpleNamespace
+        nea, client = ModuleType("Nea"), ModuleType("Nea.Client")
+        nea.__path__, client.__path__ = [], []
+        nea.Client, client.SharedDefinitions = client, shared
+        measurement = Mock()
+        measurement.__enter__ = Mock(return_value=measurement)
+        measurement.__exit__ = Mock(return_value=False)
+        measurement.data = {"O1A": [1.0]}
+        fourier = Mock(return_value=measurement)
+        handler = SimpleNamespace(connected=True, scan=SimpleNamespace(Fourier=fourier))
+        context = SimpleNamespace(Logic=SimpleNamespace(DefaultScanParameters=SimpleNamespace(
+            Spawn=lambda: SimpleNamespace(LaserSourceTargetWavelength=1.5)
+        )))
+        worker = SingleMeasurementWorker(
+            handler, context, StepScanParameters(),
+            fourier_parameters=dict(
+                interferometer_center=600.0, interferometer_distance=300.0,
+                spectral_pixels=512, averaging=2, integration_time=10.0,
+            ),
+        )
+        errors = []
+        worker.failed.connect(errors.append)
+        with patch.dict(sys.modules, {
+            "Nea": nea, "Nea.Client": client, "Nea.Client.SharedDefinitions": shared,
+        }), patch("scan_control.ScanProgressMonitor"):
+            worker.run()
+        self.assertEqual(errors, [])
+        # (low, high): the SDK's Fourier scan builds its Range from it.
+        self.assertEqual(fourier.call_args.kwargs["PhysicalRangeM"], (450.0, 750.0))
+
+
+class TipStateTests(unittest.TestCase):
+    def _context(self, approaching=False, contact=False):
+        return SimpleNamespace(Logic=SimpleNamespace(
+            IsApproachingSample=approaching, IsInContactWithSample=contact,
+        ))
+
+    def test_tip_state_from_logic_flags(self):
+        self.assertEqual(read_tip_state(self._context(contact=True)), "contact")
+        self.assertEqual(read_tip_state(self._context(approaching=True)), "approaching")
+        self.assertEqual(read_tip_state(self._context()), "retracted")
+
+    def test_monitor_reports_first_state_and_changes_only(self):
+        context = self._context()
+        reports = []
+        monitor = TipStateMonitor(context, reports.append)
+        monitor.poll()
+        monitor.poll()
+        context.Logic.IsApproachingSample = True
+        monitor.poll()
+        context.Logic.IsApproachingSample = False
+        context.Logic.IsInContactWithSample = True
+        monitor.poll()
+        self.assertEqual(reports, ["retracted", "approaching", "contact"])
+
+        # A failing read (e.g. during disconnect) keeps the last state.
+        monitor._context = SimpleNamespace()
+        self.assertEqual(monitor.poll(), "contact")
+        self.assertEqual(reports, ["retracted", "approaching", "contact"])
+
+    def test_monitor_polls_in_background_until_stopped(self):
+        context = self._context(contact=True)
+        reports = []
+        monitor = TipStateMonitor(context, reports.append, interval=0.01).start()
+        try:
+            deadline = time.monotonic() + 2
+            while not reports and time.monotonic() < deadline:
+                time.sleep(0.01)
+            context.Logic.IsInContactWithSample = False
+            deadline = time.monotonic() + 2
+            while len(reports) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        finally:
+            monitor.stop()
+        self.assertEqual(reports, ["contact", "retracted"])
+        context.Logic.IsApproachingSample = True
+        time.sleep(0.05)
+        self.assertEqual(reports, ["contact", "retracted"])
 
 if __name__ == "__main__":
     unittest.main()
