@@ -1747,6 +1747,46 @@ class ImageChannelTests(unittest.TestCase):
         self.window._connection_succeeded(handler, context, None, None, depart)
         return handler
 
+    def test_the_tip_marker_follows_the_microscope_while_connected(self):
+        window, preview = self.window, self.window.image_preview
+        window.show()
+        self._connected_window()
+        microscope = window.context.Microscope
+        for x, y in ((48.5, 51.0), (50.25, 49.75)):
+            microscope.TipPhysicalPosition = SimpleNamespace(X=x, Y=y)
+            self._process_until(lambda: preview.tip_position == QPointF(x, y))
+        window.disconnect_requested()
+        self._process_until(lambda: window._disconnect_thread is None)
+        self.assertIsNone(window._tip_position_monitor)
+        microscope.TipPhysicalPosition = SimpleNamespace(X=10.0, Y=10.0)
+        time.sleep(0.15)
+        self.app.processEvents()
+        # The last known position stays.
+        self.assertEqual(preview.tip_position, QPointF(50.25, 49.75))
+
+    def test_the_tip_marker_is_repainted_for_visible_moves_only(self):
+        preview = self.window.image_preview
+        self.window.show()
+        self.app.processEvents()
+        preview.set_tip_position(50.0, 50.0)
+        preview.repaint()
+        pixel = preview.view_size / preview._canvas_rect().width()
+
+        def repaints(x):
+            with patch.object(preview, "update") as update:
+                preview.set_tip_position(x, 50.0)
+            return update.called
+
+        self.assertFalse(repaints(50.0 + 0.1 * pixel))
+        self.assertTrue(repaints(50.0 + 2 * pixel))
+        # Small steps add up to a visible move.
+        self.assertTrue(repaints(50.0 + 0.8 * pixel))
+        # Out of view: once to remove the marker, then not again.
+        self.assertTrue(repaints(500.0))
+        preview.repaint()
+        self.assertFalse(repaints(501.0))
+        self.assertTrue(repaints(50.0))
+
     def test_closing_the_window_disconnects_and_leaves_the_tip(self):
         handler = self._connected_window()
         self.window.close()

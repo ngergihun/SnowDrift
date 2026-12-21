@@ -74,6 +74,7 @@ from scan_control import (
     TIP_RETRACTED,
     CustomWhiteLightScan,
     ScanProgressMonitor,
+    TipPositionMonitor,
     TipStateMonitor,
     interferometer_range,
     neaSNOM,
@@ -757,6 +758,8 @@ class ImagePreview(QWidget):
         self.axis_color = QColor("#a6a6a6")
         self.axis_line_color = QColor("#737373")
         self.tip_position = QPointF(50.0, 50.0)
+        # Where on the screen the tip marker was last drawn; None if outside.
+        self._drawn_tip = None
         self.tip_marker_scale = 1.0
         self.active_tool = None
         self.sticky_tool = False
@@ -820,7 +823,18 @@ class ImagePreview(QWidget):
         if not math.isfinite(x) or not math.isfinite(y):
             raise ValueError("Tip position coordinates must be finite.")
         self.tip_position = QPointF(x, y)
-        self.update()
+        position = self._phys_to_screen(self.tip_position)
+        if not self._canvas_rect().contains(position):
+            position = None
+        drawn = self._drawn_tip
+        # Repaint only for a visible move: the position is set many times a
+        # second and is never quite still.
+        if position is None or drawn is None:
+            moved = position is not drawn
+        else:
+            moved = math.hypot(position.x() - drawn.x(), position.y() - drawn.y()) >= 0.5
+        if moved:
+            self.update()
 
     def set_tip_marker_scale(self, scale):
         if not math.isfinite(scale) or scale <= 0:
@@ -1984,11 +1998,13 @@ class ImagePreview(QWidget):
             self._draw_handles(painter, overlay)
 
     def _draw_tip_position_marker(self, painter, canvas):
+        self._drawn_tip = None
         if self.parameters.scan_area_x <= 0 or self.parameters.scan_area_y <= 0:
             return
         position = self._phys_to_screen(self.tip_position)
         if not canvas.contains(position):
             return
+        self._drawn_tip = position
         painter.save()
         painter.setClipRect(canvas)
         painter.translate(position)
@@ -5093,6 +5109,8 @@ class ParameterPanel(QWidget):
 class StepScanGui(QMainWindow):
     # Tip state reported by the TipStateMonitor thread.
     tip_state_changed = Signal(object)
+    # Tip position (x, y) in um, from TipPositionMonitor.
+    tip_position_changed = Signal(float, float)
 
     def __init__(self):
         super().__init__()
@@ -5122,6 +5140,7 @@ class StepScanGui(QMainWindow):
         self._measurement_thread = None
         self._measurement_worker = None
         self._tip_monitor = None
+        self._tip_position_monitor = None
         self._measurement_label = "Measure Single"
         self._measurement_is_fourier = False
         self.spectrum_data = None
@@ -6047,6 +6066,7 @@ class StepScanGui(QMainWindow):
         self.position_status.setMinimumWidth(210)
         self.tip_state = None
         self.tip_state_changed.connect(self._show_tip_state)
+        self.tip_position_changed.connect(self.image_preview.set_tip_position)
         self._show_tip_state(None)
 
     def _build_action_bar(self):
@@ -7027,14 +7047,18 @@ class StepScanGui(QMainWindow):
         self._start_tip_monitor(context)
 
     def _start_tip_monitor(self, context):
-        """Follow the tip state live while connected."""
+        """Follow the tip state and position live while connected."""
         self._stop_tip_monitor()
         self._tip_monitor = TipStateMonitor(context, self.tip_state_changed.emit).start()
+        self._tip_position_monitor = TipPositionMonitor(
+            context, self.tip_position_changed.emit
+        ).start()
 
     def _stop_tip_monitor(self):
-        if self._tip_monitor is not None:
-            self._tip_monitor.stop()
-            self._tip_monitor = None
+        for monitor in (self._tip_monitor, self._tip_position_monitor):
+            if monitor is not None:
+                monitor.stop()
+        self._tip_monitor = self._tip_position_monitor = None
 
     @Slot(object)
     def _show_tip_state(self, state, simulated=False):
@@ -7512,7 +7536,9 @@ class StepScanGui(QMainWindow):
     @Slot(object)
     def _rapid_step_started(self, step):
         preview = self.image_preview
-        preview.set_tip_position(step.x, step.y)
+        if self._tip_position_monitor is None:
+            # Offline; else the marker follows the real tip.
+            preview.set_tip_position(step.x, step.y)
         if step.kind != POINT:
             self.status_field_2.setText(
                 f"Drift reference {step.reference} \u00b7 x {step.x:.3f}, y {step.y:.3f} \u00b5m"

@@ -10,7 +10,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 from scan_control import (
-    CustomWhiteLightScan, ScanProgressMonitor, TipStateMonitor, interferometer_range, neaSNOM,
+    CustomWhiteLightScan, ScanProgressMonitor, TipPositionMonitor, TipStateMonitor, interferometer_range, neaSNOM,
     read_tip_state,
 )
 from step_scan_app import InstrumentConnectionWorker, InstrumentDisconnectWorker
@@ -597,6 +597,47 @@ class TipStateTests(unittest.TestCase):
         context.Logic.IsApproachingSample = True
         time.sleep(0.05)
         self.assertEqual(reports, ["contact", "retracted"])
+
+
+class TipPositionTests(unittest.TestCase):
+    def _context(self, x, y):
+        return SimpleNamespace(
+            Microscope=SimpleNamespace(TipPhysicalPosition=SimpleNamespace(X=x, Y=y, Z=0.6, M=0.0))
+        )
+
+    def test_monitor_reports_every_new_position_once(self):
+        context, reports = self._context(50, 50), []
+        monitor = TipPositionMonitor(context, lambda *position: reports.append(position))
+        monitor.poll()
+        monitor.poll()
+        context.Microscope.TipPhysicalPosition.X = 51.25
+        monitor.poll()
+        self.assertEqual(reports, [(50.0, 50.0), (51.25, 50.0)])
+        # An unknown position or a failing read keeps the last one.
+        context.Microscope.TipPhysicalPosition.Y = float("nan")
+        self.assertEqual(monitor.poll(), (51.25, 50.0))
+        monitor._context = SimpleNamespace()
+        self.assertEqual(monitor.poll(), (51.25, 50.0))
+        self.assertEqual(len(reports), 2)
+
+    def test_monitor_follows_in_background_until_stopped(self):
+        context, reports = self._context(50, 50), []
+        monitor = TipPositionMonitor(context, lambda *position: reports.append(position), interval=0.01)
+        with_position = monitor.start()
+        self.assertIs(with_position, monitor)
+        try:
+            for x in (50.0, 50.5):
+                context.Microscope.TipPhysicalPosition.X = x
+                deadline = time.monotonic() + 2
+                while (x, 50.0) not in reports and time.monotonic() < deadline:
+                    time.sleep(0.005)
+        finally:
+            monitor.stop()
+        self.assertEqual(reports, [(50.0, 50.0), (50.5, 50.0)])
+        context.Microscope.TipPhysicalPosition.X = 60.0
+        time.sleep(0.05)
+        self.assertEqual(len(reports), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

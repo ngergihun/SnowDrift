@@ -149,28 +149,37 @@ def read_tip_state(context):
     return TIP_APPROACHING
 
 
-class TipStateMonitor:
-    """Poll the tip state in a background thread while connected.
+def read_tip_position(context):
+    """(x, y) of the tip on the sample in um, in the coordinates of the scans.
 
-    `callback(state)` is called with the first state read and then whenever
-    it changes (TIP_APPROACHING, TIP_IN_CONTACT or TIP_RETRACTED). Errors
-    while reading, e.g. during disconnect, are ignored and keep the last
-    state, so monitoring never disturbs the instrument.
+    The microscope reports it continuously, also when another program
+    (neaSCAN) moves the tip, so reading it asks nothing of the instrument.
+    """
+    position = context.Microscope.TipPhysicalPosition
+    return float(position.X), float(position.Y)
+
+
+class _TipMonitor:
+    """Reads a value in a background thread every `interval` s while connected.
+
+    `callback` is called with the first value read and then whenever it
+    changes. Errors while reading, e.g. during disconnect, are ignored and
+    keep the last value, so monitoring never disturbs the instrument.
+    Subclasses give the reading in poll().
     """
 
-    def __init__(self, context, callback, interval=0.5):
+    def __init__(self, context, callback, interval):
         self._context = context
         self._callback = callback
         self._interval = interval
         self._stop = Event()
         self._thread = None
-        self.state = None
 
     def start(self):
         if self._thread is not None:
             return self
         self._stop.clear()
-        self._thread = Thread(target=self._run, name="TipStateMonitor", daemon=True)
+        self._thread = Thread(target=self._run, name=type(self).__name__, daemon=True)
         self._thread.start()
         return self
 
@@ -181,7 +190,24 @@ class TipStateMonitor:
             self._thread = None
 
     def poll(self):
-        """Read the state once and report it if it changed."""
+        """Read once, report a change and return the value."""
+        raise NotImplementedError
+
+    def _run(self):
+        while not self._stop.is_set():
+            self.poll()
+            self._stop.wait(self._interval)
+
+
+class TipStateMonitor(_TipMonitor):
+    """Follows the tip state: callback(state) with TIP_APPROACHING,
+    TIP_IN_CONTACT or TIP_RETRACTED."""
+
+    def __init__(self, context, callback, interval=0.5):
+        super().__init__(context, callback, interval)
+        self.state = None
+
+    def poll(self):
         try:
             state = read_tip_state(self._context)
         except Exception:
@@ -191,10 +217,23 @@ class TipStateMonitor:
             self._callback(state)
         return state
 
-    def _run(self):
-        while not self._stop.is_set():
-            self.poll()
-            self._stop.wait(self._interval)
+
+class TipPositionMonitor(_TipMonitor):
+    """Follows the tip position: callback(x, y) in um."""
+
+    def __init__(self, context, callback, interval=0.1):
+        super().__init__(context, callback, interval)
+        self.position = None
+
+    def poll(self):
+        try:
+            position = read_tip_position(self._context)
+        except Exception:
+            return self.position
+        if position != self.position and all(map(math.isfinite, position)):
+            self.position = position
+            self._callback(*position)
+        return self.position
 
 
 class ScanProgressMonitor:
