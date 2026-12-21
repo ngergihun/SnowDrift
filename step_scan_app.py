@@ -104,21 +104,31 @@ try:
 except ImportError:
     pg = None
 
+# pySNOM is optional. On Python 3.9 pip installs a release that needs 3.10
+# (it uses match statements), which raises SyntaxError on import.
+PYSNOM_PROBLEM = None
 try:
     from pySNOM.images import BackgroundPolyFit, LineLevel
-except ImportError:
+except (ImportError, SyntaxError) as error:
     BackgroundPolyFit = None
     LineLevel = None
+    if isinstance(error, SyntaxError):
+        PYSNOM_PROBLEM = (
+            f"the installed pySNOM does not support Python "
+            f"{sys.version_info.major}.{sys.version_info.minor}"
+        )
+    else:
+        PYSNOM_PROBLEM = f"pySNOM could not be imported ({error})"
 
 try:
     from pySNOM.spectra import DataTypes, NormalizeSpectrum
-except ImportError:
+except (ImportError, SyntaxError):
     DataTypes = None
     NormalizeSpectrum = None
 
 try:
     from pySNOM.spectra import RotatePhase
-except ImportError:
+except (ImportError, SyntaxError):
     RotatePhase = None
 
 
@@ -5921,6 +5931,8 @@ class StepScanGui(QMainWindow):
         reference = self.parameter_panel.active_reference_spectrum()
         if reference is None:
             self.status_field_4.setText("Showing spectra without reference")
+        elif NormalizeSpectrum is None:
+            self.status_field_4.setText(f"Not normalized: {PYSNOM_PROBLEM}")
         elif self._normalization_reference(channel) is None:
             self.status_field_4.setText(f"Reference cannot normalize {channel}; showing raw spectra")
         else:
@@ -6432,7 +6444,7 @@ class StepScanGui(QMainWindow):
         if not line_level and not plane:
             return data
         if BackgroundPolyFit is None or LineLevel is None:
-            raise RuntimeError("Image processing requires pySNOM, which is not installed.")
+            raise RuntimeError(f"Image processing is unavailable: {PYSNOM_PROBLEM}.")
         result = np.asarray(data, dtype=float)
         if line_level:
             result = self._transform_result(LineLevel(method="median").transform(result))
@@ -7102,6 +7114,10 @@ def main():
     window = StepScanGui()
     window.show()
     startup_splash.close_splash()
+    if PYSNOM_PROBLEM is not None:
+        message = f"No leveling, normalization, phase rotation or file loading: {PYSNOM_PROBLEM}"
+        print(message, file=sys.stderr)
+        window.status_field_4.setText(message)
     return app.exec()
 
 
