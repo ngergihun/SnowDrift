@@ -16,6 +16,12 @@ from pathlib import Path
 from dataclasses import dataclass, replace
 from time import monotonic
 
+import startup_splash
+
+if __name__ == "__main__":
+    # Before the slow imports below, which are most of the startup time.
+    startup_splash.show_splash()
+
 import numpy as np
 from PySide6.QtCore import QLocale, QObject, QPoint, QPointF, QThread, QRectF, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import (
@@ -7092,9 +7098,10 @@ class StepScanGui(QMainWindow):
         self._update_overlay_tools_state(self.parameter_panel.active_tab_name())
 
 def main():
-    app = QApplication(sys.argv)
+    app = QApplication.instance() or QApplication(sys.argv)
     window = StepScanGui()
     window.show()
+    startup_splash.close_splash()
     return app.exec()
 
 

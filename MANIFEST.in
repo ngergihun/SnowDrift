@@ -4,5 +4,6 @@ include requirements.txt
 include requirements-dev.txt
 include config.yaml
 include settings.yaml
+include snowdrift_logo.svg
 include *.bat
 include *.ipynb

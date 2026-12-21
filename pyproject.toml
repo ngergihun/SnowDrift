@@ -32,7 +32,7 @@ dev = [
 ]
 
 [project.scripts]
-autoscan-gui = "step_scan_app:main"
+autoscan-gui = "startup_splash:main"
 
 [tool.setuptools]
 py-modules = [
@@ -45,6 +45,7 @@ py-modules = [
     "collapsible",
     "gui",
     "scan_control",
+    "startup_splash",
     "step_scan_app",
     "step_scan_style",
 ]
