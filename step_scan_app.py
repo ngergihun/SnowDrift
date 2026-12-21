@@ -11,6 +11,7 @@ can still open on machines without the neaSNOM SDK.
 import sys
 import math
 import threading
+import traceback
 import functools
 from pathlib import Path
 from dataclasses import dataclass, replace
@@ -49,6 +50,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -83,8 +85,11 @@ from rapid_scan_sequence import (
     MicroscopeRapidScanner,
     RapidPoint,
     SimulatedRapidScanner,
+    OPTICAL_CHANNELS,
     average_spectra,
     fourier_scan,
+    simulated_interferogram_updates,
+    simulated_interferograms,
 )
 from step_scan_sequence import (
     DRIFT_CHANNEL,
@@ -214,6 +219,8 @@ TIP_STATE_DISPLAY = {
 }
 # Time the offline Measure Single and Overview Map take, to show progress.
 SIMULATED_SINGLE_MS = 3000
+# Longest wait for disconnecting when the window closes.
+DISCONNECT_ON_CLOSE_SECONDS = 10
 SIMULATED_OVERVIEW_MS = 5000
 # How often simulated progress is redrawn.
 SIMULATED_PROGRESS_TICK_MS = 100
@@ -304,12 +311,15 @@ class InstrumentConnectionWorker(QObject):
         self.host = host
         self.fingerprint = fingerprint
         self.path_to_dll = path_to_dll
+        # The connected instrument, for closing it if nobody takes it.
+        self.handler = None
 
     @Slot()
     def run(self):
         try:
             handler = neaSNOM(self.path_to_dll, self.fingerprint, self.host)
             handler.connect_to_sensor()
+            self.handler = handler
         except Exception as error:
             self.failed.emit(str(error))
         else:
@@ -354,6 +364,9 @@ class SingleMeasurementWorker(QObject):
     progress = Signal(float, object)
     # Spectrum averaged so far, finished averaging runs and their total.
     partial = Signal(object, int, int)
+    # Interferogram of an averaging run (so far), the run, the number of runs
+    # and whether the run is finished.
+    interferogram = Signal(object, int, int, bool)
 
     def __init__(
         self, handler, context, parameters, *, overview=False, reference=False,
@@ -366,6 +379,24 @@ class SingleMeasurementWorker(QObject):
         self.parameters = parameters
         self.overview = overview
         self.reference = reference
+        self._scan = None
+        self._stop = threading.Event()
+
+    def request_stop(self):
+        """Cancel the running scan. Called from the GUI thread."""
+        self._stop.set()
+        scan = self._scan
+        if scan is not None:
+            try:
+                scan.cancel_scan()
+            except Exception:
+                pass
+
+    def stop_requested(self):
+        return self._stop.is_set()
+
+    def _scan_started(self, scan):
+        self._scan = scan
 
     @Slot()
     def run(self):
@@ -420,6 +451,7 @@ class SingleMeasurementWorker(QObject):
             start = time()
             with measurement as white_light:
                 white_light.scan()
+                self._scan_started(white_light)
                 with ScanProgressMonitor(white_light, self.context, self.progress.emit):
                     white_light.wait_for_scan()
                 if custom_scan and not white_light.is_completed:
@@ -446,6 +478,7 @@ class SingleMeasurementWorker(QObject):
             self.parameters.scanner_position_x, self.parameters.scanner_position_y,
             self.fourier_parameters, rotation=self.parameters.rotation,
             progress=self.progress.emit, partial=self.partial.emit,
+            interferogram=self.interferogram.emit, started=self._scan_started,
         )
         self.measured.emit(result, time() - start)
 
@@ -576,10 +609,17 @@ class RapidScanSequenceWorker(SequenceWorker):
 
     # Step, its spectrum averaged so far, finished averaging runs and total.
     step_partial = Signal(object, object, int, int)
+    # Step, interferogram of one of its averaging runs (so far), the run, the
+    # number of runs and whether the run is finished.
+    step_interferogram = Signal(object, object, int, int, bool)
+    # Progress of the running spectrum alone: fraction, remaining seconds.
+    scan_progress = Signal(float, object)
 
     def __init__(self, sequence, point_scanner, reference_scanner=None):
         super().__init__(sequence, [point_scanner, reference_scanner])
         point_scanner.partial = self.step_partial.emit
+        point_scanner.interferogram = self.step_interferogram.emit
+        point_scanner.progress = self._spectrum_progress
         self._skipped = set()
         self._skipped_lock = threading.Lock()
 
@@ -587,6 +627,10 @@ class RapidScanSequenceWorker(SequenceWorker):
         """Leave out these points (e.g. deleted). Called from the GUI thread."""
         with self._skipped_lock:
             self._skipped.update(keys)
+
+    def _spectrum_progress(self, fraction, remaining=None):
+        self.scan_progress.emit(fraction, remaining)
+        self._scan_progress(fraction, remaining)
 
     def _skip(self, point):
         with self._skipped_lock:
@@ -3314,6 +3358,246 @@ class DriftPlot(QWidget):
         self.plot.getViewBox().enableAutoRange(axis=pg.ViewBox.XAxis, enable=True)
 
 
+class LiveScanWindow(QDialog):
+    """Follows a running Fourier scan, next to the main window: the
+    interferogram of the newest averaging run (never averaged), growing while
+    it is measured, above the spectrum averaged so far, both of the channel
+    chosen beside them, with the settings and progress.
+
+    begin() opens it for a measurement (one spectrum, or a rapid scan of
+    many) and start_scan() announces each spectrum of it. The plots keep the
+    last data until newer arrive; their titles tell what they show. Closed by
+    the user, it stays closed until the next begin(). It only shows data and
+    keeps none but the newest, for changing the channel.
+    """
+
+    def __init__(self, colors, accent, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Live scan")
+        self.setWindowFlags(
+            Qt.Window | Qt.WindowTitleHint | Qt.WindowSystemMenuHint
+            | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint
+        )
+        # Do not take the keyboard from the main window.
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self._started = 0.0
+        self._runs = 0
+        self._name = ""
+        # Newest data to plot: (channels, description), or None.
+        self._interferogram = self._spectrum = None
+
+        plots = QVBoxLayout()
+        self.interferogram_title, self.interferogram_plot = self._add_plot(
+            plots, "Mirror position", "\u00b5m"
+        )
+        self.spectrum_title, self.spectrum_plot = self._add_plot(plots, "Wavenumber", "cm\u207b\u00b9")
+        self.interferogram_curve = self.spectrum_curve = None
+        if pg is not None:
+            self.interferogram_curve = self.interferogram_plot.plot([], [])
+            self.spectrum_curve = self.spectrum_plot.plot([], [])
+
+        display_box = QGroupBox("Display")
+        display = QFormLayout(display_box)
+        self.channel_selector = QComboBox()
+        self.channel_selector.addItems(OPTICAL_CHANNELS)
+        self.channel_selector.setCurrentText(DEFAULT_SPECTRUM_CHANNEL)
+        self.channel_selector.setToolTip("Channel of the interferogram and the spectrum")
+        self.channel_selector.currentTextChanged.connect(self._show_channel)
+        display.addRow("Channel", self.channel_selector)
+
+        self.parameter_box = QGroupBox("Measurement")
+        self.parameter_form = QFormLayout(self.parameter_box)
+        self.parameter_labels = {}
+
+        progress_box = QGroupBox("Progress")
+        progress = QFormLayout(progress_box)
+        self.state_label, self.scan_label, self.run_label = QLabel(), QLabel(), QLabel()
+        self.elapsed_label, self.remaining_label = QLabel(), QLabel()
+        self.scan_bar, self.total_bar = QProgressBar(), QProgressBar()
+        self.state_label.setWordWrap(True)
+        progress.addRow("State", self.state_label)
+        progress.addRow("Spectrum", self.scan_label)
+        progress.addRow("Runs", self.run_label)
+        progress.addRow("This spectrum", self.scan_bar)
+        self.total_name = QLabel("All spectra")
+        progress.addRow(self.total_name, self.total_bar)
+        progress.addRow("Elapsed", self.elapsed_label)
+        progress.addRow("Remaining", self.remaining_label)
+
+        side = QVBoxLayout()
+        side.addWidget(display_box)
+        side.addWidget(self.parameter_box)
+        side.addWidget(progress_box)
+        side.addStretch(1)
+        side_widget = QWidget()
+        side_widget.setLayout(side)
+        side_widget.setFixedWidth(340)
+        layout = QHBoxLayout(self)
+        layout.addLayout(plots, 1)
+        layout.addWidget(side_widget)
+        self.resize(1000, 680)
+        self.set_theme(colors, accent)
+        self._show_channel()
+
+    @staticmethod
+    def _add_plot(layout, x_label, x_units):
+        """(title label, plot) added to `layout`; without pyqtgraph the plot
+        is None and a note is shown."""
+        title = QLabel()
+        layout.addWidget(title)
+        if pg is None:
+            layout.addWidget(QLabel("Install pyqtgraph to show the plot"), 1)
+            return title, None
+        plot = RoundedPlotWidget()
+        plot.getPlotItem().layout.setContentsMargins(8, 10, 14, 6)
+        plot.setLabel("bottom", x_label, units=x_units)
+        for axis in ("bottom", "left"):
+            plot.getAxis(axis).enableAutoSIPrefix(False)
+        layout.addWidget(plot, 1)
+        return title, plot
+
+    def set_theme(self, colors, accent):
+        style_combo_popup(self.channel_selector, colors, accent)
+        for plot, curve in (
+            (self.interferogram_plot, self.interferogram_curve), (self.spectrum_plot, self.spectrum_curve),
+        ):
+            if plot is None:
+                continue
+            plot.setBackground(colors["card"])
+            for axis in ("bottom", "left"):
+                plot.getAxis(axis).setPen(colors["text"])
+                plot.getAxis(axis).setTextPen(colors["text"])
+            curve.setPen(pg.mkPen(accent, width=1.5))
+
+    def begin(self, parameters, mirror_range, scans=1):
+        """Open for a new measurement of `scans` spectra with the settings
+        `parameters`, a dict name -> text, and interferograms over the
+        (low, high) um `mirror_range`."""
+        while self.parameter_form.rowCount():
+            self.parameter_form.removeRow(0)
+        self.parameter_labels = {}
+        for name, text in parameters.items():
+            label = QLabel(text)
+            label.setWordWrap(True)
+            self.parameter_form.addRow(name, label)
+            self.parameter_labels[name] = label
+        self._started = monotonic()
+        self._interferogram = self._spectrum = None
+        self._show_channel()
+        if self.interferogram_plot is not None and mirror_range[0] < mirror_range[1]:
+            # The whole range from the start: the curve grows into it.
+            self.interferogram_plot.setXRange(*mirror_range, padding=0.02)
+        for bar in (self.scan_bar, self.total_bar):
+            bar.setValue(0)
+        for widget in (self.total_name, self.total_bar):
+            widget.setVisible(scans > 1)
+        self.scan_label.setText("")
+        self.run_label.setText("")
+        self.elapsed_label.setText(format_duration(0))
+        self.remaining_label.setText("")
+        self.set_state("Starting\u2026")
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+
+    def set_state(self, text):
+        self.state_label.setText(text)
+
+    def start_scan(self, name, runs, number=1, scans=1, position=None):
+        """The next spectrum, `number` of `scans`, is now measured."""
+        self._name = name
+        self._runs = runs
+        self.set_state("Measuring")
+        self.scan_label.setText(f"{name} ({number} of {scans})" if scans > 1 else name)
+        self.run_label.setText(f"0 of {runs} done")
+        self.scan_bar.setValue(0)
+        if position is not None and "Position" in self.parameter_labels:
+            self.parameter_labels["Position"].setText(position)
+
+    def channel(self):
+        """The channel shown in both plots."""
+        return self.channel_selector.currentText()
+
+    @Slot()
+    def _show_channel(self):
+        """Show the newest data of the chosen channel, fitted to the plots."""
+        label, units = StepScanGui._spectrum_axis_label(self.channel())
+        for plot in (self.interferogram_plot, self.spectrum_plot):
+            if plot is not None:
+                plot.setLabel("left", label, units=units)
+                plot.getViewBox().enableAutoRange(axis=pg.ViewBox.YAxis)
+        if self.spectrum_plot is not None:
+            self.spectrum_plot.getViewBox().enableAutoRange(axis=pg.ViewBox.XAxis)
+        self._draw_interferogram()
+        self._draw_spectrum()
+
+    def _draw_interferogram(self):
+        self._draw(self.interferogram_curve, self.interferogram_title, "interferogram", "M", self._interferogram)
+
+    def _draw_spectrum(self):
+        self._draw(self.spectrum_curve, self.spectrum_title, "spectrum", "Wavenumber", self._spectrum)
+
+    def _draw(self, curve, title, kind, axis, newest):
+        """Plot the chosen channel of `newest`, (channels, description)."""
+        channel, x, y = self.channel(), [], []
+        text = f"{channel} {kind}"
+        if newest is not None:
+            data, description = newest
+            text += f" \u00b7 {description}"
+            if channel in data and axis in data:
+                x, y = (np.ravel(np.asarray(data[name], dtype=float)) for name in (axis, channel))
+            else:
+                text += " (channel not measured)"
+        title.setText(text)
+        if curve is not None:
+            size = min(len(x), len(y))
+            curve.setData(x[:size], y[:size])
+
+    @Slot(object, int, int, bool)
+    def show_interferogram(self, data, run, total, finished=True):
+        """Plot the interferogram of averaging run `run` in place of the last:
+        all of it, or the points measured so far."""
+        text = f"{self._name}, run {run} of {total}"
+        if not finished:
+            text += f" \u00b7 measuring, {np.size(data['M'])} points"
+        self._interferogram = (data, text)
+        self._draw_interferogram()
+        self.run_label.setText(f"{run if finished else run - 1} of {total} done")
+
+    def show_spectrum(self, spectra, done, total):
+        """Plot the spectrum averaged over the `done` finished runs."""
+        runs = "run 1" if done == 1 else f"average of runs 1\u2013{done}"
+        self._spectrum = (spectra, f"{self._name}, {runs} of {total}")
+        self._draw_spectrum()
+
+    def scan_measured(self, spectra):
+        """The running spectrum is complete; `spectra` is empty if missing."""
+        self.scan_bar.setValue(100)
+        self.run_label.setText(f"{self._runs} of {self._runs} done")
+        if spectra:
+            self.show_spectrum(spectra, self._runs, self._runs)
+
+    @Slot(float, object)
+    def set_scan_progress(self, fraction, _remaining=None):
+        self.scan_bar.setValue(round(min(max(fraction, 0.0), 1.0) * 100))
+
+    @Slot(float, object)
+    def set_total_progress(self, fraction, remaining=None):
+        """Progress of the whole measurement."""
+        self.total_bar.setValue(round(min(max(fraction, 0.0), 1.0) * 100))
+        self.elapsed_label.setText(format_duration(monotonic() - self._started))
+        if remaining is not None and math.isfinite(remaining):
+            self.remaining_label.setText(format_duration(remaining))
+
+    def finish(self, text):
+        """The measurement ended: "Complete", "Stopped", ..."""
+        self.set_state(text)
+        self.elapsed_label.setText(format_duration(monotonic() - self._started))
+        self.remaining_label.setText("")
+
+
 class ReferenceSpectrumItem(ListRowItem):
     """One row of the reference spectrum list: index, editable name, file name."""
 
@@ -4875,20 +5159,82 @@ class StepScanGui(QMainWindow):
         # The threaded sequence running in _measurement_thread: "step",
         # "rapid" or None. Start Sequence stops it.
         self._running_sequence = None
+        # Opened by the first Fourier scan.
+        self.live_scan_window = None
+        # Set once the window closes: late results of its threads are ignored.
+        self._closing = False
+        self._live_scan_runs = self._live_scan_number = 0
+        self._simulated_advance = None
         self._build_menu()
         self._build_ui()
 
     def closeEvent(self, event):
-        if self._running_sequence is not None and self._measurement_worker is not None:
+        if self.measurement_running() and not self._confirm_abort_and_quit():
+            event.ignore()
+            return
+        self._closing = True
+        if self._measurement_worker is not None:
             # Cancel the running scan before the window goes away.
             self._measurement_worker.request_stop()
             if self._measurement_thread is not None:
                 self._measurement_thread.wait(30000)
+        self._disconnect_on_close()
         self._stop_tip_monitor()
         for timer in (self._acquisition_timer, self._progress_timer):
             timer.stop()
         self._simulated_finish = None
+        if self.live_scan_window is not None:
+            self.live_scan_window.close()
         super().closeEvent(event)
+
+    def measurement_running(self):
+        """Whether any measurement runs: a single scan, an overview, a
+        sequence, or a simulated one."""
+        return self._measurement_thread is not None or self._simulation_busy
+
+    def _confirm_abort_and_quit(self):
+        """Ask whether to abort the running measurement and quit. The
+        measurement goes on meanwhile."""
+        dialog = QMessageBox(
+            QMessageBox.Warning, "Measurement running",
+            f"{self._measurement_label} is still running.\n\nAbort it and quit?",
+            parent=self,
+        )
+        abort = dialog.addButton("Abort and quit", QMessageBox.DestructiveRole)
+        keep = dialog.addButton("Keep measuring", QMessageBox.RejectRole)
+        # Enter, Escape and the X button keep measuring.
+        dialog.setDefaultButton(keep)
+        dialog.setEscapeButton(keep)
+        dialog.exec()
+        return dialog.clickedButton() is abort
+
+    def _disconnect_on_close(self):
+        """Disconnect from the instrument, if connected, and wait for it. As
+        with Disconnect, the tip stays where it is."""
+        if self._disconnect_thread is not None:
+            self._disconnect_thread.wait(DISCONNECT_ON_CLOSE_SECONDS * 1000)
+            return
+        handler = self.handler if self.connected else None
+        if self._connection_thread is not None:
+            # A connection being made is closed as soon as it is there.
+            self._connection_thread.wait(30000)
+            handler = self._connection_worker.handler
+        if handler is None:
+            return
+        self._stop_tip_monitor()
+
+        def close():
+            try:
+                handler.close()
+            except Exception:
+                print("Disconnecting failed:", file=sys.stderr)
+                traceback.print_exc()
+
+        # In a thread, so that the window closes even if this hangs.
+        thread = threading.Thread(target=close, name="DisconnectOnClose", daemon=True)
+        thread.start()
+        thread.join(DISCONNECT_ON_CLOSE_SECONDS)
+        self._clear_connection_state()
 
     def _build_menu(self):
         menu = self.menuBar().addMenu("Menu")
@@ -5430,6 +5776,8 @@ class StepScanGui(QMainWindow):
             )
         )
 
+        if self.live_scan_window is not None:
+            self.live_scan_window.set_theme(self.theme_colors, self.accent_color)
         if hasattr(self, "spectrum_plot"):
             self._apply_spectrum_theme()
         if hasattr(self, "image_preview"):
@@ -6187,12 +6535,17 @@ class StepScanGui(QMainWindow):
     @Slot()
     def _update_simulated_progress(self):
         if self._simulated_progress is not None:
-            self.status_field_3.setText(format_progress(*self._simulated_progress()))
+            fraction, remaining = self._simulated_progress()
+            self.status_field_3.setText(format_progress(fraction, remaining))
+            if self._simulated_advance is not None:
+                self._simulated_advance(fraction, remaining)
 
-    def _simulate_acquisition(self, duration_ms, finish):
+    def _simulate_acquisition(self, duration_ms, finish, advance=None):
         """Run an offline acquisition for `duration_ms` with progress, then
-        call finish(elapsed seconds)."""
+        call finish(elapsed seconds). `advance(fraction, remaining seconds)`
+        is called with the progress, if given."""
         started = monotonic()
+        self._simulated_advance = advance
 
         def progress():
             elapsed = monotonic() - started
@@ -6281,13 +6634,31 @@ class StepScanGui(QMainWindow):
             QMessageBox.warning(self, "Measure Single", f"Could not load simulated spectrum: {error}")
             return
 
+        rapid = self.parameter_panel.rapid_scan_parameters()
+        runs = rapid["averaging"]
+        interferogram = simulated_interferograms(result["spectra"], rapid)
+        shown = [0.0]
+
+        def advance(fraction, remaining):
+            self._show_live_scan_progress(fraction, remaining)
+            before, shown[0] = shown[0], min(runs, runs * fraction)
+            if interferogram is not None:
+                for data, run, finished in simulated_interferogram_updates(
+                    interferogram, runs, before, shown[0]
+                ):
+                    self.live_scan_window.show_interferogram(data, run, runs, finished)
+            if int(shown[0]) > int(before):
+                self.live_scan_window.show_spectrum(result["spectra"], int(shown[0]), runs)
+
         def finish(elapsed_seconds):
+            advance(1.0, 0.0)
             self._measurement_is_fourier = True
             self._single_measurement_succeeded(result, elapsed_seconds)
 
         self._measurement_label = "Measure Single (simulated)"
         self.status_field_2.setText("Measuring: 1 x 1 px")
-        self._simulate_acquisition(self.simulated_single_ms, finish)
+        self._open_live_scan_for_single(rapid, self.parameter_panel.current_parameters())
+        self._simulate_acquisition(self.simulated_single_ms, finish, advance)
 
     def start_reference_scan(self):
         reference = self.reference_area_parameters
@@ -6376,12 +6747,54 @@ class StepScanGui(QMainWindow):
         self._measurement_worker.measured.connect(self._single_measurement_succeeded)
         self._measurement_worker.progress.connect(self._show_measurement_progress)
         self._measurement_worker.partial.connect(self._single_measurement_partial)
+        if fourier_parameters:
+            self._open_live_scan_for_single(fourier_parameters, parameters)
+            self._measurement_worker.progress.connect(self._show_live_scan_progress)
+            self._measurement_worker.interferogram.connect(self.live_scan_window.show_interferogram)
         self._measurement_worker.failed.connect(self._single_measurement_failed)
-        self._measurement_worker.finished.connect(self._measurement_thread.quit)
+        # Direct, so that the thread also ends while the window waits for it
+        # on close (also below).
+        self._measurement_worker.finished.connect(self._measurement_thread.quit, Qt.DirectConnection)
         self._measurement_worker.finished.connect(self._measurement_worker.deleteLater)
         self._measurement_thread.finished.connect(self._single_measurement_finished)
         self._measurement_thread.finished.connect(self._measurement_thread.deleteLater)
         self._measurement_thread.start()
+
+    def _open_live_scan(self, rapid, scans=1, position="", extra=None):
+        """Open the live window for a Fourier measurement of `scans` spectra
+        with the rapid-scan settings `rapid`."""
+        if self.live_scan_window is None:
+            self.live_scan_window = LiveScanWindow(self.theme_colors, self.accent_color, self)
+        low, high = interferometer_range(
+            rapid["interferometer_center"], rapid["interferometer_distance"]
+        )
+        seconds = rapid_point_seconds(
+            rapid["spectral_pixels"], rapid["averaging"], rapid["integration_time"]
+        )
+        self.live_scan_window.begin({
+            "Type": self._measurement_label,
+            "Position": position,
+            "Mirror range": f"{low:.2f} \u2013 {high:.2f} \u00b5m",
+            "Spectral resolution": (
+                f"{spectral_resolution(low, high):.3f} cm\u207b\u00b9" if high > low else "\u2014"
+            ),
+            "Pixels": f"{rapid['spectral_pixels']}",
+            "Averaging": f"{rapid['averaging']} run{'' if rapid['averaging'] == 1 else 's'}",
+            "Integration time": f"{rapid['integration_time']:g} ms per pixel",
+            "Time per spectrum": f"\u2248 {format_duration(seconds)}",
+            **(extra or {}),
+        }, mirror_range=(low, high), scans=scans)
+
+    def _open_live_scan_for_single(self, rapid, parameters):
+        x, y = parameters.scanner_position_x, parameters.scanner_position_y
+        self._open_live_scan(rapid, position=f"x {x:.3f}, y {y:.3f} \u00b5m")
+        self.live_scan_window.start_scan("Single spectrum", rapid["averaging"])
+
+    @Slot(float, object)
+    def _show_live_scan_progress(self, fraction, remaining_seconds):
+        """Progress of a single Fourier scan in the live window."""
+        self.live_scan_window.set_scan_progress(fraction)
+        self.live_scan_window.set_total_progress(fraction, remaining_seconds)
 
     @Slot(float, object)
     def _show_measurement_progress(self, fraction, remaining_seconds):
@@ -6397,6 +6810,7 @@ class StepScanGui(QMainWindow):
     @Slot(object, int, int)
     def _single_measurement_partial(self, spectra, done, total):
         self._plot_partial_spectrum("", spectra, done, total)
+        self.live_scan_window.show_spectrum(spectra, done, total)
         self.status_field_2.setText(f"Measuring: run {done}/{total} done")
 
     @Slot(object, float)
@@ -6404,6 +6818,9 @@ class StepScanGui(QMainWindow):
         if getattr(self, "_measurement_is_fourier", False):
             self.spectrum_data = image_data
             problem = self._plot_spectrum(image_data)
+            if self.live_scan_window is not None:
+                self.live_scan_window.scan_measured(fourier_result_channels(image_data)[0])
+                self.live_scan_window.finish("Spectrum missing" if problem else "Complete")
             self.status_field_2.setText(
                 "Measured: no spectrum" if problem else "Measured: Fourier spectrum"
             )
@@ -6537,6 +6954,10 @@ class StepScanGui(QMainWindow):
 
     @Slot(str)
     def _single_measurement_failed(self, message):
+        if self._closing:
+            return
+        if self._measurement_is_fourier and self.live_scan_window is not None:
+            self.live_scan_window.finish("Failed")
         self.status_field_3.setText("")
         self.status_field_4.setText(f"{self._measurement_label} failed")
         QMessageBox.critical(self, f"{self._measurement_label} failed", message)
@@ -6577,7 +6998,7 @@ class StepScanGui(QMainWindow):
         self._connection_thread.started.connect(self._connection_worker.run)
         self._connection_worker.connected.connect(self._connection_succeeded)
         self._connection_worker.failed.connect(self._connection_failed)
-        self._connection_worker.finished.connect(self._connection_thread.quit)
+        self._connection_worker.finished.connect(self._connection_thread.quit, Qt.DirectConnection)
         self._connection_worker.finished.connect(self._connection_worker.deleteLater)
         self._connection_thread.finished.connect(self._connection_thread.deleteLater)
         self._connection_thread.finished.connect(self._connection_finished)
@@ -6592,6 +7013,8 @@ class StepScanGui(QMainWindow):
         approach_sample,
         depart_sample,
     ):
+        if self._closing:
+            return
         self.handler = handler
         self.context = context
         self.nea = nea
@@ -6626,6 +7049,8 @@ class StepScanGui(QMainWindow):
 
     @Slot(str)
     def _connection_failed(self, message):
+        if self._closing:
+            return
         self._clear_connection_state()
         self.connection_status.setText("Disconnected")
         self.status_field_4.setText("Connection failed")
@@ -6662,7 +7087,7 @@ class StepScanGui(QMainWindow):
         self._disconnect_thread.started.connect(self._disconnect_worker.run)
         self._disconnect_worker.disconnected.connect(self._disconnect_succeeded)
         self._disconnect_worker.failed.connect(self._disconnect_failed)
-        self._disconnect_worker.finished.connect(self._disconnect_thread.quit)
+        self._disconnect_worker.finished.connect(self._disconnect_thread.quit, Qt.DirectConnection)
         self._disconnect_worker.finished.connect(self._disconnect_worker.deleteLater)
         self._disconnect_thread.finished.connect(self._disconnect_thread.deleteLater)
         self._disconnect_thread.finished.connect(self._disconnect_finished)
@@ -6679,6 +7104,8 @@ class StepScanGui(QMainWindow):
 
     @Slot(str)
     def _disconnect_failed(self, message):
+        if self._closing:
+            return
         QMessageBox.warning(self, "Disconnect warning", message)
 
     @Slot()
@@ -6854,6 +7281,7 @@ class StepScanGui(QMainWindow):
                 point_scanner = SimulatedRapidScanner(
                     spectrum, scan_seconds=self.simulated_rapid_point_ms / 1000.0,
                     runs=rapid["averaging"],
+                    interferogram_of=simulated_interferograms(spectrum["spectra"], rapid),
                 )
                 if drift_corrected:
                     data, recorded = read_simulated_overview(SIMULATED_OVERVIEW_FILE, reference)
@@ -6924,6 +7352,17 @@ class StepScanGui(QMainWindow):
         )
         preview.points_changed.connect(self._rapid_points_changed)
         worker.step_partial.connect(self._rapid_step_partial)
+        self._live_scan_runs, self._live_scan_number = rapid["averaging"], 0
+        self._open_live_scan(rapid, scans=sequence.point_measurements, extra={
+            "Points": f"{len(points)}"
+            + (f", measured {sequence.repeats} times" if sequence.repeats > 1 else ""),
+            "Drift correction": (
+                f"every {panel.reference_after_points.value()} spectra" if drift_corrected else "off"
+            ),
+        })
+        worker.step_interferogram.connect(self._rapid_step_interferogram)
+        worker.scan_progress.connect(self.live_scan_window.set_scan_progress)
+        worker.progress.connect(self.live_scan_window.set_total_progress)
         self._start_sequence_worker(
             "rapid", worker, self._rapid_step_started, self._rapid_step_measured,
             self._rapid_scan_completed, self._rapid_scan_stopped,
@@ -6984,6 +7423,10 @@ class StepScanGui(QMainWindow):
 
     @Slot(str)
     def _sequence_failed(self, message):
+        if self._closing:
+            return
+        if self._running_sequence == "rapid":
+            self.live_scan_window.finish("Failed")
         self.status_field_3.setText("")
         self.status_field_4.setText(f"{self._measurement_label} failed")
         QMessageBox.critical(self, f"{self._measurement_label} failed", message)
@@ -7074,16 +7517,27 @@ class StepScanGui(QMainWindow):
             self.status_field_2.setText(
                 f"Drift reference {step.reference} \u00b7 x {step.x:.3f}, y {step.y:.3f} \u00b5m"
             )
+            self.live_scan_window.set_state(f"Drift reference {step.reference}")
             return
         source = self._rapid_point_source(step)
         if source is not None and preview.set_point_state(*source, POINT_MEASURING):
             self._rapid_measuring = step.point.key
         self.status_field_2.setText(self._rapid_step_text(step))
+        sequence = self.rapid_scan_sequence
+        self._live_scan_number += 1
+        self.live_scan_window.start_scan(
+            step.point.name, self._live_scan_runs, self._live_scan_number, sequence.point_measurements,
+            f"x {step.x:.3f}, y {step.y:.3f} \u00b5m",
+        )
 
     def _rapid_step_text(self, step):
         repeats = self.rapid_scan_sequence.repeats if self.rapid_scan_sequence else 1
         passes = f" \u00b7 pass {step.repeat}/{repeats}" if repeats > 1 else ""
         return f"Measuring: {step.point.name}{passes}"
+
+    @Slot(object, object, int, int, bool)
+    def _rapid_step_interferogram(self, step, data, run, total, finished):
+        self.live_scan_window.show_interferogram(data, run, total, finished)
 
     @Slot(object, object, int, int)
     def _rapid_step_partial(self, step, spectra, done, total):
@@ -7092,6 +7546,7 @@ class StepScanGui(QMainWindow):
         if self._rapid_measuring != step.point.key:
             return
         self._plot_partial_spectrum(step.point.name, spectra, done, total)
+        self.live_scan_window.show_spectrum(spectra, done, total)
         self.status_field_2.setText(f"{self._rapid_step_text(step)} \u00b7 run {done}/{total} done")
 
     @Slot(object, object)
@@ -7108,6 +7563,7 @@ class StepScanGui(QMainWindow):
             return
         self._rapid_measuring = None
         spectrum, problem = fourier_result_channels(data)
+        self.live_scan_window.scan_measured(spectrum)
         if problem:
             self.rapid_missing_spectra += 1
             self.rapid_spectrum_problem = problem
@@ -7151,6 +7607,9 @@ class StepScanGui(QMainWindow):
         self._show_rapid_scan_summary(sequence)
         self.status_field_3.setText(f"Done in {format_duration(round(elapsed_seconds))}")
         missing = self.rapid_missing_spectra
+        self.live_scan_window.finish(
+            f"Complete, {missing} of {sequence.measured_points} spectra missing" if missing else "Complete"
+        )
         if missing:
             self._show_missing_spectrum(
                 f"{self._measurement_label}: {missing} of {sequence.measured_points} spectra missing",
@@ -7163,6 +7622,7 @@ class StepScanGui(QMainWindow):
 
     @Slot(object)
     def _rapid_scan_stopped(self, sequence):
+        self.live_scan_window.finish("Stopped")
         self._show_rapid_scan_summary(sequence)
         self.status_field_3.setText("")
         self.status_field_4.setText(

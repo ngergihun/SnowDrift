@@ -27,10 +27,13 @@ from rapid_scan_sequence import (
     fourier_scan,
     load_spectra,
     rapid_scan_plan,
+    simulated_interferogram_updates,
 )
 from step_scan_app import (
     SIMULATED_OVERVIEW_FILE,
+    SIMULATED_SPECTRUM_FILE,
     ImagePreview,
+    LiveScanWindow,
     POINT_MEASURED,
     POINT_PENDING,
     RapidScanSequenceWorker,
@@ -38,6 +41,7 @@ from step_scan_app import (
     StepScanParameters,
     WhiteLightScanParameters,
     read_simulated_overview,
+    read_simulated_spectrum,
 )
 from step_scan_sequence import DRIFT_CHANNEL, SimulatedStepScanner, StepScanStopped
 
@@ -371,7 +375,7 @@ class LiveSpectrumMonitorTests(unittest.TestCase):
         self.loaded = dict.fromkeys(("M", *OPTICAL_CHANNELS), 0)
         self.source = SimpleNamespace(
             ScanParameters=self._parameters("old"),
-            get_Item=lambda channel: SimpleNamespace(RawLoadedCount=self.loaded[channel]),
+            get_Item=lambda channel: FakeRawPixels(self.loaded[channel], 1e-6 if channel == "M" else 1.0),
         )
         self.context = SimpleNamespace(Microscope=SimpleNamespace(Preview=self.source))
         self.value = 0.0
@@ -433,6 +437,88 @@ class LiveSpectrumMonitorTests(unittest.TestCase):
         self.assertEqual(self.handlers, [])
         self.preview.Dispose.assert_called_once_with()
 
+    def test_every_run_reports_its_own_interferogram(self):
+        reported = []
+        monitor = LiveSpectrumMonitor(
+            self.context, None,
+            lambda data, run, total, finished: finished and reported.append((run, total, data)),
+        )
+        monitor._previous_scan = monitor._scan_id()
+        self.source.ScanParameters = self._parameters("new")
+        for points in range(17):
+            self._receive(points)
+            for _ in range(3):
+                self.assertIsNone(monitor.read())
+            self.assertEqual(len(reported), points // 4)
+        self.assertEqual([entry[:2] for entry in reported], [(1, 4), (2, 4), (3, 4), (4, 4)])
+        for run, _, data in reported:
+            # Not averaged; the mirror positions are in um.
+            np.testing.assert_allclose(data["O2A"], np.arange(4) + 10.0 * (run - 1))
+            np.testing.assert_allclose(data["M"], np.arange(4) + 10.0 * (run - 1))
+            self.assertEqual(set(data), {"M", *OPTICAL_CHANNELS})
+
+    def test_the_running_interferogram_is_followed_point_by_point(self):
+        reported = []
+        monitor = LiveSpectrumMonitor(self.context, None, lambda *result: reported.append(result))
+        monitor._previous_scan = monitor._scan_id()
+        self.source.ScanParameters = self._parameters("new")
+        monitor.read()
+        for points in (0, 1, 3, 3, 6, 16):
+            self._receive(points)
+            # As between two looks at the spectrum.
+            monitor._follow_interferogram()
+        self.assertEqual(
+            [(data["O2A"].size, run, total, finished) for data, run, total, finished in reported],
+            # No report without new points; run 1 is completed before run 2.
+            [(1, 1, 4, False), (3, 1, 4, False), (4, 1, 4, True), (2, 2, 4, False),
+             (4, 2, 4, True), (4, 3, 4, True), (4, 4, 4, True)],
+        )
+        for data, run, _, _ in reported:
+            np.testing.assert_allclose(data["O2A"], np.arange(data["O2A"].size) + 10.0 * (run - 1))
+            self.assertEqual({values.size for values in data.values()}, {data["M"].size})
+
+    def test_every_channel_of_the_running_interferogram_has_the_same_points(self):
+        reported = []
+        monitor = LiveSpectrumMonitor(self.context, None, lambda *result: reported.append(result))
+        monitor._previous_scan = monitor._scan_id()
+        self.source.ScanParameters = self._parameters("new")
+        monitor.read()
+        self._receive(3)
+        self.loaded["O4P"] = 2
+        monitor._follow_interferogram()
+        self.assertEqual({values.size for values in reported[0][0].values()}, {2})
+
+    def test_the_last_run_is_reported_if_the_scan_ends_before_the_next_look(self):
+        reported = []
+        with LiveSpectrumMonitor(
+            self.context, None, lambda data, run, total, finished: reported.append(run), interval=0.01
+        ) as monitor:
+            self.source.ScanParameters = self._parameters("new")
+            deadline = time.monotonic() + 5.0
+            while monitor._scan is None and time.monotonic() < deadline:
+                time.sleep(0.005)
+            monitor._stop.set()
+            self._receive(16)
+        self.assertEqual(reported[-1], 4)
+        self.assertEqual(reported, sorted(set(reported)))
+
+    def test_a_broken_interferogram_keeps_the_spectra(self):
+        calls = []
+
+        def broken(*result):
+            calls.append(result)
+            raise RuntimeError("no plot")
+
+        monitor = LiveSpectrumMonitor(self.context, lambda *result: None, broken)
+        monitor._previous_scan = monitor._scan_id()
+        self.source.ScanParameters = self._parameters("new")
+        monitor.read()
+        self._receive(4)
+        with patch("sys.stderr"):
+            monitor.read()
+            self.assertEqual(monitor.read()[1:], (1, 4))
+        self.assertEqual(len(calls), 1)
+
     def test_a_run_counts_once_every_channel_has_it(self):
         monitor = self._monitor()
         self.source.ScanParameters = self._parameters("new")
@@ -456,13 +542,16 @@ class LiveSpectrumMonitorTests(unittest.TestCase):
         self.assertEqual(reported, [])
         self.preview.Dispose.assert_called_once_with()
 
-    def test_fourier_scan_watches_the_runs_but_reads_no_interferograms(self):
+    def test_fourier_scan_watches_the_runs_but_keeps_no_interferograms(self):
         class Measurement(Mock):
             @property
             def data(self):
                 raise AssertionError("The interferograms are not to be read.")
 
-        for averaging, watched in ((4, True), (1, False)):
+        shown = Mock()
+        for averaging, interferogram, watched in (
+            (4, None, True), (1, None, False), (4, shown, True), (1, shown, True),
+        ):
             measurement = Measurement(spectra=SPECTRUM["spectra"])
             measurement.__enter__ = Mock(return_value=measurement)
             measurement.__exit__ = Mock(return_value=False)
@@ -479,9 +568,25 @@ class LiveSpectrumMonitorTests(unittest.TestCase):
                     patch("rapid_scan_sequence.LiveSpectrumMonitor") as monitor:
                 monitor.return_value.__enter__ = Mock()
                 monitor.return_value.__exit__ = Mock(return_value=False)
-                result = fourier_scan(handler, context, "P1", 1.0, 2.0, rapid, partial=partial)
+                result = fourier_scan(handler, context, "P1", 1.0, 2.0, rapid, partial=partial, interferogram=interferogram)
             self.assertEqual(result, {"spectra": SPECTRUM["spectra"], "spectrum_error": ""})
             self.assertEqual(monitor.called, watched)
+            if watched:
+                monitor.assert_called_once_with(context, partial, interferogram)
+
+
+class FakeRawPixels:
+    """A raw channel of the live preview: run r (from 0) holds 0..3 + 10 r,
+    of which only the points loaded so far are given."""
+
+    def __init__(self, loaded, scale):
+        self.RawLoadedCount = loaded
+        self.scale = scale
+
+    def __getitem__(self, index):
+        _, run = index
+        loaded = min(4, max(0, self.RawLoadedCount - 4 * run))
+        return (np.arange(loaded) + 10.0 * run) * self.scale
 
 
 class FakePixels:
@@ -546,6 +651,23 @@ class ScannerTests(unittest.TestCase):
         self.assertIsNone(kwargs["LaserSource"])
         self.assertIs(result["spectra"], measurement.spectra)
         measurement.scan.assert_called_once_with()
+
+    def test_runs_filled_up_after_a_cancel_are_not_reported(self):
+        scanner = MicroscopeRapidScanner(None, None, {})
+        scanner.partial, scanner.interferogram = Mock(), Mock()
+        step = self._step()
+
+        def fourier_scan(*_args, partial, interferogram, **_options):
+            interferogram("data", 1, 4, False)
+            partial("spectra", 1, 4)
+            scanner.cancel()
+            interferogram("filled up", 4, 4, True)
+            partial("filled up", 3, 4)
+
+        with patch("rapid_scan_sequence.fourier_scan", fourier_scan), self.assertRaises(StepScanStopped):
+            scanner(step)
+        scanner.interferogram.assert_called_once_with(step, "data", 1, 4, False)
+        scanner.partial.assert_called_once_with(step, "spectra", 1, 4)
 
     def test_microscope_cancel_cancels_the_running_spectrum(self):
         scanner = MicroscopeRapidScanner(None, None, {})
@@ -654,6 +776,24 @@ class RapidScanWorkerTests(unittest.TestCase):
         worker = RapidScanSequenceWorker(sequence, points, reference)
         worker.request_stop()
         self.assertTrue(points.cancelled and reference.cancelled)
+
+
+class SimulatedInterferogramTests(unittest.TestCase):
+    def test_updates_complete_the_finished_runs_and_grow_the_running_one(self):
+        def interferogram_of(run):
+            return {"M": np.arange(10.0), "O2A": np.full(10, float(run))}
+
+        def updates(before, after):
+            return [
+                (data["O2A"].size, data["O2A"][0], run, finished)
+                for data, run, finished in simulated_interferogram_updates(interferogram_of, 3, before, after)
+            ]
+
+        self.assertEqual(updates(0.0, 0.0), [])
+        self.assertEqual(updates(0.0, 0.5), [(5, 1.0, 1, False)])
+        self.assertEqual(updates(0.5, 1.25), [(10, 1.0, 1, True), (2, 2.0, 2, False)])
+        self.assertEqual(updates(1.25, 3.0), [(10, 2.0, 2, True), (10, 3.0, 3, True)])
+        self.assertEqual(updates(3.0, 3.0), [])
 
 
 class RapidScanGuiTests(unittest.TestCase):
@@ -773,6 +913,116 @@ class RapidScanGuiTests(unittest.TestCase):
         step = SimpleNamespace(point=SimpleNamespace(key="P1", name="P1"), repeat=1)
         window._rapid_step_partial(step, SPECTRUM["spectra"], 1, 4)
         self.assertIs(window._spectrum_curves, curves)
+
+    def test_the_live_window_follows_every_run(self):
+        window = self.window
+        window.parameter_panel.rapid_averaging.setValue(3)
+        window.simulated_rapid_point_ms = 400
+        self.assertIsNone(window.live_scan_window)
+        runs, growing, original = [], [], LiveScanWindow.show_interferogram
+
+        def record(live, data, run, total, finished):
+            original(live, data, run, total, finished)
+            x, y = live.interferogram_curve.getData()
+            np.testing.assert_allclose(y, data["O2A"])
+            entry = (run, total, y, live.interferogram_title.text(), live.run_label.text())
+            (runs if finished else growing).append(entry)
+
+        with patch.object(LiveScanWindow, "show_interferogram", record):
+            self._run()
+        live = window.live_scan_window
+        self.assertTrue(live.isVisible())
+        self.assertEqual([entry[:2] for entry in runs], [(1, 3), (2, 3), (3, 3)] * 4)
+        # While a run is measured, its points so far are shown.
+        self.assertTrue(growing)
+        pixels = window.parameter_panel.rapid_scan_parameters()["spectral_pixels"]
+        for run, total, y, title, done in growing:
+            self.assertLess(y.size, pixels)
+            self.assertIn(f"run {run} of 3 \u00b7 measuring, {y.size} points", title)
+            self.assertEqual(done, f"{run - 1} of 3 done")
+        low, high = live.interferogram_plot.getViewBox().viewRange()[0]
+        self.assertLessEqual(low, 0.0)
+        self.assertGreaterEqual(high, 800.0)
+        # Each run replaces the one before.
+        self.assertFalse(np.allclose(runs[0][2], runs[1][2]))
+        self.assertTrue(runs[1][3].endswith("run 2 of 3"))
+        self.assertEqual(runs[1][4], "2 of 3 done")
+        self.assertEqual(live.state_label.text(), "Complete")
+        self.assertIn("(4 of 4)", live.scan_label.text())
+        self.assertIn("average of runs 1\u20133 of 3", live.spectrum_title.text())
+        self.assertEqual((live.scan_bar.value(), live.total_bar.value()), (100, 100))
+        rapid = window.parameter_panel.rapid_scan_parameters()
+        labels = {name: label.text() for name, label in live.parameter_labels.items()}
+        self.assertEqual(labels["Averaging"], "3 runs")
+        self.assertEqual(labels["Pixels"], str(rapid["spectral_pixels"]))
+        self.assertEqual(labels["Points"], "4")
+        self.assertRegex(labels["Position"], r"^x \d+\.\d{3}, y \d+\.\d{3} ")
+        # The points hold spectra only.
+        recorded = read_simulated_spectrum(SIMULATED_SPECTRUM_FILE)["spectra"]
+        for spectra in window.image_preview.point_spectra():
+            self.assertLessEqual(set(spectra), set(recorded))
+            self.assertEqual(np.size(spectra["O2A"]), np.size(recorded["O2A"]))
+
+    def test_the_live_window_shows_the_chosen_channel(self):
+        window = self.window
+        window.parameter_panel.rapid_averaging.setValue(2)
+        self._run()
+        live = window.live_scan_window
+        selector = live.channel_selector
+        self.assertEqual([selector.itemText(i) for i in range(selector.count())], list(OPTICAL_CHANNELS))
+        self.assertEqual(live.channel(), "O2A")
+        recorded = read_simulated_spectrum(SIMULATED_SPECTRUM_FILE)["spectra"]
+        # Also after the scan both plots change at once, to its newest data.
+        selector.setCurrentText("O3P")
+        np.testing.assert_allclose(live.spectrum_curve.getData()[1], recorded["O3P"])
+        np.testing.assert_allclose(live.interferogram_curve.getData()[1], live._interferogram[0]["O3P"])
+        self.assertTrue(live.interferogram_title.text().startswith("O3P interferogram"))
+        self.assertIn("average of runs 1\u20132 of 2", live.spectrum_title.text())
+        for plot in (live.interferogram_plot, live.spectrum_plot):
+            self.assertEqual(plot.getAxis("left").labelText, "O3P phase")
+            self.assertEqual(plot.getAxis("left").labelUnits, "rad")
+        # The choice stays for the next scan; the main plot has its own.
+        self._run()
+        self.assertEqual(live.channel(), "O3P")
+        np.testing.assert_allclose(live.spectrum_curve.getData()[1], recorded["O3P"])
+        self.assertEqual(window.spectrum_channel_selector.currentText(), "O2A")
+        # A channel that was not measured leaves the plot empty.
+        live.show_spectrum({"Wavenumber": np.arange(4.0), "O2A": np.ones(4)}, 1, 2)
+        self.assertIn("not measured", live.spectrum_title.text())
+        # pyqtgraph gives None for a curve without data.
+        self.assertIsNone(live.spectrum_curve.getData()[1])
+
+    def test_a_closed_live_window_opens_again_with_the_next_scan(self):
+        window = self.window
+        window.parameter_panel.rapid_averaging.setValue(1)
+        self._run()
+        live = window.live_scan_window
+        live.close()
+        live.show_interferogram({"M": [0.0, 1.0], "O2A": [1.0, 2.0]}, 1, 1)
+        self.assertFalse(live.isVisible())
+        self._run()
+        self.assertIs(window.live_scan_window, live)
+        self.assertTrue(live.isVisible())
+        window._toggle_theme()
+        self.assertEqual(
+            live.spectrum_plot.backgroundBrush().color().name(), window.theme_colors["card"]
+        )
+        window.close()
+        self.assertFalse(live.isVisible())
+
+    def test_measure_single_opens_the_live_window(self):
+        window = self.window
+        window.parameter_panel.rapid_averaging.setValue(2)
+        window.simulated_single_ms = 0
+        window.get_image()
+        live = window.live_scan_window
+        self.assertTrue(live.isVisible())
+        self.assertEqual(live.state_label.text(), "Measuring")
+        self.assertFalse(live.total_bar.isVisible())
+        window._finish_simulated_acquisition()
+        self.assertEqual(live.state_label.text(), "Complete")
+        self.assertEqual(live.run_label.text(), "2 of 2 done")
+        self.assertIn("run 2 of 2", live.interferogram_title.text())
 
     def test_offline_drift_corrected_scan_repeats_points_and_follows_drift(self):
         window = self.window

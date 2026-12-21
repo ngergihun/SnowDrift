@@ -27,6 +27,7 @@ import traceback
 from contextlib import nullcontext
 from dataclasses import dataclass
 from threading import Event, Thread
+from time import monotonic
 
 import numpy as np
 
@@ -329,12 +330,16 @@ def read_fourier_spectra(context, scan_id):
 
 
 class LiveSpectrumMonitor:
-    """Reports the spectrum of a running Fourier scan after each of its
+    """Reports the results of a running Fourier scan after each of its
     averaging runs, from a background thread.
 
     `callback(spectra, done, total)` gets the spectrum averaged over the
     `done` finished runs of `total`. The last run is not reported: the
-    finished scan's spectrum follows. neaSCAN computes the spectra as for its
+    finished scan's spectrum follows. `interferogram(data, run, total,
+    finished)` gets every run's own interferograms, not averaged: {"M": mirror
+    positions (um), "O0A": values, ...} with all OPTICAL_CHANNELS. While run
+    `run` is measured it gets the points so far (`finished` is False) every
+    `live_interval` s, then all of them once. Either may be None. neaSCAN computes the spectra as for its
     own window: its Fourier preview of the scan being measured keeps the
     observed channels up to date, using finished runs only. (ForceLoading
     would follow the scan until it ends.)
@@ -344,10 +349,12 @@ class LiveSpectrumMonitor:
     and must never disturb the scan.
     """
 
-    def __init__(self, context, callback, interval=0.5):
+    def __init__(self, context, callback, interferogram=None, interval=0.5, live_interval=0.2):
         self._context = context
         self._callback = callback
+        self._interferogram = interferogram
         self._interval = interval
+        self._live_interval = live_interval
         self._stop = Event()
         self._thread = None
         self._previous_scan = None
@@ -357,6 +364,10 @@ class LiveSpectrumMonitor:
         # Finished runs seen at the last look, and those reported.
         self._seen = 0
         self._reported = 0
+        # Runs whose finished interferogram was reported, and the number of
+        # points (of all runs) reported.
+        self._interferograms = 0
+        self._points = 0
 
     def __enter__(self):
         try:
@@ -388,6 +399,7 @@ class LiveSpectrumMonitor:
         import Nea.Client.SharedDefinitions as nea
 
         self._scan, self._seen, self._reported = scan, 0, 0
+        self._interferograms = self._points = 0
         self._preview = processing.FourierPreview.CreateForFourier(self._context.Microscope.Preview)
         for name in OPTICAL_CHANNELS:
             pixels = self._preview.get_Item(nea.Channel.FromString(name))
@@ -405,8 +417,8 @@ class LiveSpectrumMonitor:
         if preview is not None:
             preview.Dispose()
 
-    def _finished_runs(self):
-        """Number of runs that every channel has been received of."""
+    def _received(self):
+        """(finished runs, points of the next run) received of every channel."""
         import Nea.Client.SharedDefinitions as nea
 
         source = self._context.Microscope.Preview
@@ -414,7 +426,51 @@ class LiveSpectrumMonitor:
             int(source.get_Item(nea.Channel.FromString(name)).RawLoadedCount)
             for name in ("M", *OPTICAL_CHANNELS)
         )
-        return received // int(source.ScanParameters.ResolutionDepth)
+        return divmod(received, int(source.ScanParameters.ResolutionDepth))
+
+    def _total_runs(self):
+        return int(self._context.Microscope.Preview.ScanParameters.DepthRuns)
+
+    def _read_interferogram(self, run, points=None):
+        """The interferograms of run `run` (from 0): its first `points`
+        points, or all."""
+        import Nea.Client.SharedDefinitions as nea
+        from nea_tools.utils.array_converter import as_numpy_array
+
+        source = self._context.Microscope.Preview
+        # Unmeasured points of a run are left out by neaSCAN.
+        data = {
+            name: np.array(
+                as_numpy_array(source.get_Item(nea.Channel.FromString(name))[0, run]), dtype=float
+            )[:points]
+            for name in ("M", *OPTICAL_CHANNELS)
+        }
+        data["M"] *= 1e6  # The mirror positions are in m.
+        return data
+
+    def _report_interferograms(self, done, points):
+        """Report the interferograms of the runs finished since the last
+        look, then the `points` points so far of the run after them."""
+        if self._interferogram is None:
+            return
+        total = self._total_runs()
+        try:
+            while self._interferograms < done:
+                run = self._interferograms
+                self._interferograms = run + 1
+                self._interferogram(self._read_interferogram(run), run + 1, total, True)
+            if points and done < total and (done, points) != self._points:
+                self._points = (done, points)
+                self._interferogram(self._read_interferogram(done, points), done + 1, total, False)
+        except Exception:
+            print("The live interferogram is not available:", file=sys.stderr)
+            traceback.print_exc()
+            self._interferogram = None
+
+    def _follow_interferogram(self):
+        """Report the interferogram so far, if the scan is still shown."""
+        if self._scan is not None and self._scan_id() == self._scan:
+            self._report_interferograms(*self._received())
 
     def read(self):
         """(spectra, done, total) if another run has finished, else None."""
@@ -425,12 +481,13 @@ class LiveSpectrumMonitor:
             self._close()
             self._open(scan)
             return None
-        done = self._finished_runs()
-        total = int(self._context.Microscope.Preview.ScanParameters.DepthRuns)
+        done, points = self._received()
+        total = self._total_runs()
+        self._report_interferograms(done, points)
         # neaSCAN transforms a run just after receiving it: read the spectrum
         # at the next look.
         settled, self._seen = done == self._seen, done
-        if not settled or not self._reported < done < total:
+        if self._callback is None or not settled or not self._reported < done < total:
             return None
         spectra, _ = _fourier_channels(self._preview, lambda channel: None)
         if not has_optical_channel(spectra):
@@ -440,10 +497,19 @@ class LiveSpectrumMonitor:
 
     def _run(self):
         try:
-            while not self._stop.wait(self._interval):
+            live = self._interferogram is not None
+            pause = min(self._interval, self._live_interval) if live else self._interval
+            next_read = 0.0
+            while not self._stop.wait(pause):
+                if monotonic() < next_read:
+                    self._follow_interferogram()
+                    continue
+                next_read = monotonic() + self._interval
                 result = self.read()
                 if result is not None and not self._stop.is_set():
                     self._callback(*result)
+            # The last run may have finished since the last look.
+            self._follow_interferogram()
         except Exception:
             print("The live spectrum is not available:", file=sys.stderr)
             traceback.print_exc()
@@ -475,15 +541,20 @@ def load_spectra(measurement, context):
     return None, reason or "the SDK returned no spectral channels"
 
 
-def fourier_scan(handler, context, step_name, x, y, rapid, *, rotation=0.0, progress=None, started=None, partial=None):
+def fourier_scan(
+    handler, context, step_name, x, y, rapid, *, rotation=0.0, progress=None, started=None,
+    partial=None, interferogram=None,
+):
     """A nano-FTIR spectrum (Fourier scan) at (x, y) um with the rapid-scan
     settings `rapid` (interferometer_center, interferometer_distance,
     spectral_pixels, averaging, integration_time). Returns
     {"spectra": ..., "spectrum_error": ...}; without any spectral channel,
-    spectra is None and spectrum_error tells why. The interferograms are not
-    read. `started(measurement)` is called once the scan runs, so that it can
-    be cancelled. `partial(spectra, done, total)` gets the spectrum averaged
-    so far after each averaging run but the last."""
+    spectra is None and spectrum_error tells why. `started(measurement)` is
+    called once the scan runs, so that it can be cancelled.
+    `partial(spectra, done, total)` gets the spectrum averaged so far after
+    each averaging run but the last. `interferogram(data, run, total,
+    finished)` gets each run's interferograms to show them, also while they
+    are measured (see LiveSpectrumMonitor); the result holds none."""
     from scan_control import ScanProgressMonitor
 
     default_parameters = context.Logic.DefaultScanParameters.Spawn()
@@ -513,8 +584,8 @@ def fourier_scan(handler, context, step_name, x, y, rapid, *, rotation=0.0, prog
     with measurement as fourier:
         if started is not None:
             started(fourier)
-        live = partial is not None and rapid["averaging"] > 1
-        with LiveSpectrumMonitor(context, partial) if live else nullcontext():
+        live = interferogram is not None or (partial is not None and rapid["averaging"] > 1)
+        with LiveSpectrumMonitor(context, partial, interferogram) if live else nullcontext():
             fourier.scan()
             with ScanProgressMonitor(fourier, context, progress or (lambda *_: None)):
                 fourier.wait_for_scan()
@@ -534,6 +605,9 @@ class MicroscopeRapidScanner:
         self.progress = progress
         # partial(step, spectra, done, total) after each averaging run.
         self.partial = None
+        # interferogram(step, data, run, total, finished) during and after
+        # each averaging run.
+        self.interferogram = None
         self._measurement = None
         self._cancelled = Event()
 
@@ -543,12 +617,19 @@ class MicroscopeRapidScanner:
     def __call__(self, step):
         if self._cancelled.is_set():
             raise StepScanStopped()
-        partial = self.partial
+        def for_step(callback):
+            def report(*result):
+                # neaSCAN fills up the unmeasured runs of a cancelled scan.
+                if not self._cancelled.is_set():
+                    callback(step, *result)
+
+            return None if callback is None else report
+
         try:
             result = fourier_scan(
                 self.handler, self.context, step.name, step.x, step.y, self.rapid,
                 rotation=self.rotation, progress=self.progress, started=self._started,
-                partial=None if partial is None else lambda *result: partial(step, *result),
+                partial=for_step(self.partial), interferogram=for_step(self.interferogram),
             )
         finally:
             self._measurement = None
@@ -568,35 +649,99 @@ class MicroscopeRapidScanner:
             pass
 
 
+def simulated_interferograms(spectra, rapid):
+    """A function run -> interferograms {"M": ..., "O0A": ..., ...} that fit
+    the spectra `spectra` and the settings `rapid`, with new noise in every
+    run. Only harmonics with an amplitude spectrum are included; None without
+    any. For use without a microscope."""
+    harmonics = [name[:-1] for name in OPTICAL_CHANNELS if name.endswith("A") and name in (spectra or {})]
+    if not harmonics or "Wavenumber" not in spectra:
+        return None
+    low, high = interferometer_range(
+        rapid["interferometer_center"], rapid["interferometer_distance"]
+    )
+    position = np.linspace(low, high, max(2, int(rapid["spectral_pixels"])))
+    wavenumber = np.nan_to_num(np.ravel(spectra["Wavenumber"]))
+    amplitudes = np.column_stack(
+        [np.nan_to_num(np.ravel(spectra[f"{harmonic}A"])) for harmonic in harmonics]
+    )
+    # The light path changes by twice the mirror movement; 1 um = 1e-4 cm.
+    path = 2e-4 * (position - (low + high) / 2.0)
+    signals = np.cos(2.0 * np.pi * np.outer(path, wavenumber)) @ amplitudes
+    peaks = np.abs(signals).max(axis=0)
+    signals = signals / np.where(peaks > 0, peaks, 1.0)
+
+    def interferogram(run):
+        noise = np.random.default_rng(run).normal(scale=0.03, size=(2, *signals.shape))
+        # The detector signal of each harmonic, with a constant phase (rad).
+        values = (2.0 + signals + noise[0]) * np.exp(0.5j) + 1j * noise[1]
+        data = {"M": position.copy()}
+        for column, harmonic in enumerate(harmonics):
+            data[f"{harmonic}A"] = np.abs(values[:, column])
+            data[f"{harmonic}P"] = np.angle(values[:, column])
+        return data
+
+    return interferogram
+
+
+def simulated_interferogram_updates(interferogram_of, runs, before, after):
+    """What a measurement of `runs` runs reports when it goes on from
+    `before` to `after` (in runs, e.g. 1.5: halfway through run 2), as (data,
+    run, finished): the runs finished meanwhile, then the points so far of the
+    running one. `interferogram_of`: see simulated_interferograms."""
+    done = min(runs, int(after))
+    for run in range(int(before) + 1, done + 1):
+        yield interferogram_of(run), run, True
+    if done < runs:
+        data = interferogram_of(done + 1)
+        points = int((after - done) * data["M"].size)
+        if points:
+            yield {name: values[:points] for name, values in data.items()}, done + 1, False
+
+
 class SimulatedRapidScanner:
     """Offline stand-in for the point spectra: every spectrum takes
     `scan_seconds` and returns the recorded `spectrum` result, also after
-    each but the last of its averaging `runs`."""
+    each but the last of its averaging `runs`. `interferogram_of(run)` gives
+    the interferogram to report during and after each run, if any."""
 
-    def __init__(self, spectrum, *, scan_seconds=1.0, runs=1, progress=None):
+    def __init__(self, spectrum, *, scan_seconds=1.0, runs=1, interferogram_of=None, progress=None):
         self.spectrum = spectrum
         self.scan_seconds = scan_seconds
         self.runs = max(1, int(runs))
+        self.interferogram_of = interferogram_of
         self.progress = progress
         # partial(step, spectra, done, total) after each averaging run.
         self.partial = None
+        # interferogram(step, data, run, total, finished) during and after
+        # each averaging run.
+        self.interferogram = None
         self._cancelled = Event()
+
+    def _report_runs(self, step, before, after):
+        """Report what was measured between `before` and `after` (in runs)."""
+        if self.interferogram is not None and self.interferogram_of is not None:
+            for data, run, finished in simulated_interferogram_updates(
+                self.interferogram_of, self.runs, before, after
+            ):
+                self.interferogram(step, data, run, self.runs, finished)
+        if self.partial is not None and int(before) < int(after) < self.runs:
+            self.partial(step, dict(self.spectrum["spectra"]), int(after), self.runs)
 
     def __call__(self, step):
         duration = max(0.0, float(self.scan_seconds))
-        elapsed, tick, reported = 0.0, 0.05, 0
+        elapsed, tick, measured = 0.0, 0.05, 0.0
         while elapsed < duration:
             if self._cancelled.wait(min(tick, duration - elapsed)):
                 raise StepScanStopped()
             elapsed += tick
             if self.progress is not None:
                 self.progress(min(1.0, elapsed / duration), max(0.0, duration - elapsed))
-            done = int(self.runs * elapsed / duration)
-            if self.partial is not None and reported < done < self.runs:
-                reported = done
-                self.partial(step, dict(self.spectrum["spectra"]), done, self.runs)
+            before, measured = measured, min(self.runs, self.runs * elapsed / duration)
+            self._report_runs(step, before, measured)
         if self._cancelled.is_set():
             raise StepScanStopped()
+        self._report_runs(step, measured, self.runs)
         return {
             key: (dict(value) if isinstance(value, dict) else value)
             for key, value in self.spectrum.items()

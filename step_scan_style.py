@@ -256,6 +256,18 @@ QFrame#overlayToolbar {
     border: 1px solid $card_border;
     border-radius: 6px;
 }
+QProgressBar {
+    background-color: $input;
+    border: 1px solid $input_border;
+    border-radius: 4px;
+    color: $text;
+    min-height: 18px;
+    text-align: center;
+}
+QProgressBar::chunk {
+    background-color: $accent_container;
+    border-radius: 3px;
+}
 QStatusBar {
     background-color: $background;
     border-top: 0;

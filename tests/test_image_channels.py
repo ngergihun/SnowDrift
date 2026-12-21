@@ -1,3 +1,4 @@
+import io
 import os
 import shutil
 import tempfile
@@ -12,7 +13,7 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtCore import QPoint, QPointF, Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
@@ -47,7 +48,9 @@ class ImageChannelTests(unittest.TestCase):
         tabs.setCurrentIndex(next(i for i in range(tabs.count()) if tabs.tabText(i) == name))
 
     def tearDown(self):
-        self.window.close()
+        # A test may leave a measurement running: do not ask.
+        with patch.object(StepScanGui, "_confirm_abort_and_quit", return_value=True):
+            self.window.close()
 
     def _run_sequence(self):
         """Load the recorded rapid scan: overview, measured points, spectra."""
@@ -1732,6 +1735,129 @@ class ImageChannelTests(unittest.TestCase):
                 handler.close.assert_called_once_with()
                 depart.assert_not_called()
                 self.assertEqual(window.status_field_4.text(), text)
+
+    def _connected_window(self, contact=True):
+        """The window connected to a fake instrument; returns its handler."""
+        context = SimpleNamespace(
+            Logic=SimpleNamespace(IsApproachingSample=False, IsInContactWithSample=contact),
+            Microscope=SimpleNamespace(IsRegulatorOutputEnabled=contact),
+        )
+        handler = Mock(connected=True)
+        depart = handler.depart = Mock()
+        self.window._connection_succeeded(handler, context, None, None, depart)
+        return handler
+
+    def test_closing_the_window_disconnects_and_leaves_the_tip(self):
+        handler = self._connected_window()
+        self.window.close()
+        handler.close.assert_called_once_with()
+        handler.depart.assert_not_called()
+        self.assertFalse(self.window.connected)
+        self.assertIsNone(self.window._tip_monitor)
+        self.window.close()
+        handler.close.assert_called_once_with()
+
+    def test_closing_goes_on_if_disconnecting_fails_or_hangs(self):
+        released = threading.Event()
+        self.addCleanup(released.set)
+        for close, reported in (
+            (Mock(side_effect=RuntimeError("no server")), "RuntimeError: no server"), (released.wait, ""),
+        ):
+            with self.subTest(close=close):
+                self.window = StepScanGui()
+                self._connected_window().close = close
+                with patch("step_scan_app.DISCONNECT_ON_CLOSE_SECONDS", 0.2), \
+                        patch("sys.stderr", io.StringIO()) as errors:
+                    self.assertTrue(self.window.close())
+                self.assertIn(reported, errors.getvalue())
+                self.assertNotIn("NameError", errors.getvalue())
+                self.assertFalse(self.window.connected)
+
+    def test_closing_cancels_a_single_scan_before_disconnecting(self):
+        window, calls = self.window, []
+        cancelled, waiting = threading.Event(), threading.Event()
+        handler = self._connected_window()
+        handler.close.side_effect = lambda: calls.append("disconnect")
+
+        def fourier_scan(*_args, started, **_options):
+            started(SimpleNamespace(cancel_scan=lambda: (calls.append("cancel"), cancelled.set())))
+            waiting.set()
+            if not cancelled.wait(5.0):
+                raise AssertionError("not cancelled")
+            calls.append("scan ended")
+            raise RuntimeError("cancelled")
+
+        self._process_until(lambda: window.tip_state is not None)
+        with patch("step_scan_app.fourier_scan", fourier_scan), \
+                patch("step_scan_app.QMessageBox.critical") as critical:
+            window.get_image()
+            self._process_until(waiting.is_set)
+            with patch.object(StepScanGui, "_confirm_abort_and_quit", return_value=False):
+                self.assertFalse(window.close())
+            self.assertEqual(calls, [])
+            self.assertTrue(window.connected)
+            with patch.object(StepScanGui, "_confirm_abort_and_quit", return_value=True) as confirm:
+                self.assertTrue(window.close())
+            confirm.assert_called_once_with()
+            self.assertEqual(calls, ["cancel", "scan ended", "disconnect"])
+            self._process_until(lambda: window._measurement_thread is None)
+        critical.assert_not_called()
+
+    def test_closing_during_a_measurement_asks_first(self):
+        window, asked = self.window, []
+        window.show()
+
+        def answer(press):
+            def act():
+                dialog = self.app.activeModalWidget()
+                asked.append((dialog.text(), [button.text() for button in dialog.buttons()]))
+                press(dialog)
+            QTimer.singleShot(0, act)
+
+        def click(text):
+            return lambda dialog: next(b for b in dialog.buttons() if b.text() == text).click()
+
+        window.get_image()
+        self.assertTrue(window.simulation_running())
+        for press in (
+            click("Keep measuring"), lambda dialog: dialog.reject(),
+            lambda dialog: QTest.keyClick(dialog, Qt.Key_Escape),
+            lambda dialog: dialog.defaultButton().click(),
+        ):
+            answer(press)
+            self.assertFalse(window.close())
+            self.assertTrue(window.isVisible())
+            self.assertTrue(window.live_scan_window.isVisible())
+            self.assertTrue(window.simulation_running())
+        answer(click("Abort and quit"))
+        self.assertTrue(window.close())
+        self.assertFalse(window.isVisible())
+        self.assertEqual(len(asked), 5)
+        self.assertIn("Measure Single (simulated) is still running", asked[0][0])
+        self.assertEqual(set(asked[0][1]), {"Abort and quit", "Keep measuring"})
+
+    def test_closing_without_a_measurement_does_not_ask(self):
+        with patch.object(StepScanGui, "_confirm_abort_and_quit") as confirm:
+            self.assertTrue(self.window.close())
+        confirm.assert_not_called()
+
+    def test_closing_while_connecting_closes_the_new_connection(self):
+        window, connecting, go_on = self.window, threading.Event(), threading.Event()
+
+        def connect():
+            connecting.set()
+            go_on.wait(5.0)
+
+        handler = Mock(connect_to_sensor=connect)
+        with patch("step_scan_app.neaSNOM", return_value=handler):
+            window.connect_requested()
+            self._process_until(connecting.is_set)
+            threading.Timer(0.1, go_on.set).start()
+            window.close()
+            handler.close.assert_called_once_with()
+            self._process_until(lambda: window._connection_thread is None)
+        self.assertFalse(window.connected)
+        self.assertIsNone(window._tip_monitor)
 
     def test_offline_acquisition_does_not_approach(self):
         window = self.window

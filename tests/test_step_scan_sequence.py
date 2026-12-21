@@ -403,7 +403,9 @@ class StepScanGuiTests(unittest.TestCase):
         self._set_reference_area()
 
     def tearDown(self):
-        self.window.close()
+        # A test may leave a measurement running: do not ask.
+        with patch.object(StepScanGui, "_confirm_abort_and_quit", return_value=True):
+            self.window.close()
 
     def _set_reference_area(self):
         """Select a reference area as drawing one does: the Drift reference
