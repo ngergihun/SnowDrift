@@ -73,11 +73,13 @@ from scan_control import (
     TIP_IN_CONTACT,
     TIP_RETRACTED,
     CustomWhiteLightScan,
+    LiveImageMonitor,
     ScanProgressMonitor,
     TipPositionMonitor,
     TipStateMonitor,
     interferometer_range,
     neaSNOM,
+    partial_image,
     read_tip_state,
 )
 from rapid_scan_sequence import (
@@ -368,6 +370,8 @@ class SingleMeasurementWorker(QObject):
     # Interferogram of an averaging run (so far), the run, the number of runs
     # and whether the run is finished.
     interferogram = Signal(object, int, int, bool)
+    # Channels of a white-light image so far; NaN where not measured yet.
+    image_partial = Signal(object)
 
     def __init__(
         self, handler, context, parameters, *, overview=False, reference=False,
@@ -450,7 +454,8 @@ class SingleMeasurementWorker(QObject):
                 )
 
             start = time()
-            with measurement as white_light:
+            with LiveImageMonitor(self.context, self.image_partial.emit), \
+                    measurement as white_light:
                 white_light.scan()
                 self._scan_started(white_light)
                 with ScanProgressMonitor(white_light, self.context, self.progress.emit):
@@ -592,12 +597,16 @@ class SequenceWorker(QObject):
 class StepScanSequenceWorker(SequenceWorker):
     """Runs a drift-corrected step-scan sequence in a worker thread."""
 
+    # The image being measured and its channels so far.
+    image_partial = Signal(object, object)
+
     def __init__(self, parameters, positions, scanner, *, purge_seconds=0.0):
         super().__init__(
             DriftCorrectedStepScan(parameters, positions, scanner), [scanner],
             purge_seconds=purge_seconds,
         )
         self.scanner = scanner
+        scanner.partial = self.image_partial.emit
 
     def _fraction(self, fraction):
         sequence = self.sequence
@@ -968,9 +977,12 @@ class ImagePreview(QWidget):
         # Flip vertically for display only: data row 0 is drawn at the bottom
         # (low y) of the scan area. The data and physical coordinates of the
         # axes, overlays and points are unchanged.
-        rgb = np.ascontiguousarray(self._lut[index[::-1]])
-        height, width, _ = rgb.shape
-        self.image = QImage(rgb.data, width, height, width * 3, QImage.Format_RGB888).copy()
+        # Pixels without a value (not measured yet) are transparent.
+        height, width = index.shape
+        rgba = np.empty((height, width, 4), dtype=np.uint8)
+        rgba[..., :3] = self._lut[index[::-1]]
+        rgba[..., 3] = np.where(np.isnan(self.image_data[::-1]), 0, 255)
+        self.image = QImage(rgba.data, width, height, width * 4, QImage.Format_RGBA8888).copy()
         self.color_range_changed.emit(low, high)
         self.update()
 
@@ -5147,6 +5159,8 @@ class StepScanGui(QMainWindow):
         self._spectrum_curves = []
         self._measurement_parameters = None
         self._image_channels = {}
+        # The running white-light measurement has shown its image so far.
+        self._partial_image_shown = False
         self.overlay_tool_buttons = {}
         # Rapid scan (Rapid Scan tab): (overlay, index) of each point by its
         # key, every spectrum measured at it, the point being measured.
@@ -6494,7 +6508,9 @@ class StepScanGui(QMainWindow):
         self.status_field_2.setText(
             f"Measuring: {parameters.pixel_area_x} x {parameters.pixel_area_y} px"
         )
-        self._simulate_acquisition(self.simulated_single_ms, finish)
+        self._simulate_acquisition(
+            self.simulated_single_ms, finish, self._simulated_partial_image(data, parameters)
+        )
 
     def start_overview_map(self):
         parameters = replace(self.overview_map_parameters)
@@ -6525,7 +6541,9 @@ class StepScanGui(QMainWindow):
         self.status_field_2.setText(
             f"Measuring: {parameters.pixel_area_x} x {parameters.pixel_area_y} px"
         )
-        self._simulate_acquisition(self.simulated_overview_ms, finish)
+        self._simulate_acquisition(
+            self.simulated_overview_ms, finish, self._simulated_partial_image(data, parameters)
+        )
 
     def simulation_running(self):
         """True while an offline acquisition (single, overview, sequence) runs."""
@@ -6734,6 +6752,7 @@ class StepScanGui(QMainWindow):
 
         self._measurement_label = label
         self.status_field_4.setToolTip("")
+        self._partial_image_shown = False
         self._measurement_parameters = parameters
         self._measurement_is_fourier = fourier_parameters is not None
         if fourier_parameters:
@@ -6767,6 +6786,7 @@ class StepScanGui(QMainWindow):
         self._measurement_worker.measured.connect(self._single_measurement_succeeded)
         self._measurement_worker.progress.connect(self._show_measurement_progress)
         self._measurement_worker.partial.connect(self._single_measurement_partial)
+        self._measurement_worker.image_partial.connect(self._show_partial_image)
         if fourier_parameters:
             self._open_live_scan_for_single(fourier_parameters, parameters)
             self._measurement_worker.progress.connect(self._show_live_scan_progress)
@@ -6852,7 +6872,11 @@ class StepScanGui(QMainWindow):
             return
         selected_channel = self.image_channel_selector.currentText()
         try:
-            channel = self._show_image_channels(image_data, self._measurement_parameters)
+            # Keep the user's zoom while the image was measured.
+            channel = self._show_image_channels(
+                image_data, self._measurement_parameters,
+                reset_view=not self._partial_image_shown,
+            )
         except Exception as error:
             self.status_field_4.setText("Preview failed")
             QMessageBox.warning(self, "Preview failed", str(error))
@@ -6867,6 +6891,40 @@ class StepScanGui(QMainWindow):
             self.status_field_4.setText(f"{selected_channel} unavailable; showing {channel}")
         else:
             self.status_field_4.setText(f"{self._measurement_label} complete")
+
+    @Slot(object)
+    def _show_partial_image(self, data):
+        """Show the image of a white-light scan so far."""
+        if not self._can_show_partial(data):
+            return
+        if not self._partial_image_shown and self._measurement_label.startswith("Overview Map"):
+            # It shows the old map and would cover the new one.
+            self.image_preview.clear_reference_image()
+        try:
+            self._show_image_channels(
+                data, self._measurement_parameters, reset_view=not self._partial_image_shown
+            )
+        except Exception as error:
+            # Not modal: the scan goes on.
+            self.status_field_4.setText(f"Preview failed: {error}")
+        self._partial_image_shown = True
+
+    def _can_show_partial(self, data):
+        """Not without the selected channel, which would change the selection:
+        the channels do not all arrive at the same moment."""
+        selected = self.image_channel_selector.currentText()
+        return not self._closing and (not selected or selected in data)
+
+    def _simulated_partial_image(self, data, parameters):
+        """The `advance` of _simulate_acquisition that builds up `data`."""
+        self._partial_image_shown = False
+
+        def advance(fraction, _remaining):
+            if 0.0 < fraction < 1.0:
+                self._measurement_parameters = parameters
+                self._show_partial_image(partial_image(data, fraction))
+
+        return advance
 
     def _show_missing_spectrum(self, text, problem):
         """Report a missing spectrum in the status bar, with the reason
@@ -6922,7 +6980,8 @@ class StepScanGui(QMainWindow):
             self.status_field_4.setText("Preview failed")
             QMessageBox.warning(self, "Preview failed", str(error))
             return
-        self.status_field_2.setText(f"Measured: {channel}")
+        if not self.measurement_running():
+            self.status_field_2.setText(f"Measured: {channel}")
 
     def _display_data(self, data):
         line_level = self.line_level_button.isChecked()
@@ -6932,6 +6991,14 @@ class StepScanGui(QMainWindow):
         if BackgroundPolyFit is None or LineLevel is None:
             raise RuntimeError(f"Image processing is unavailable: {PYSNOM_PROBLEM}.")
         result = np.asarray(data, dtype=float)
+        measured = np.isfinite(result).all(axis=1)
+        if not measured.all():
+            # Still being measured: process the finished lines.
+            if measured.sum() < 3:
+                return data
+            processed = np.full(result.shape, np.nan)
+            processed[measured] = self._display_data(result[measured])
+            return processed
         if line_level:
             result = self._transform_result(LineLevel(method="median").transform(result))
         if plane:
@@ -7240,6 +7307,7 @@ class StepScanGui(QMainWindow):
         panel.clear_sequence_drift()
         self.status_field_2.setText(f"{worker.sequence.total} images")
         worker.purging.connect(self._step_scan_purging)
+        worker.image_partial.connect(self._step_scan_image_partial)
         self._start_sequence_worker(
             "step", worker, self._step_scan_image_started, self._step_scan_image_measured,
             self._step_scan_completed, self._step_scan_stopped,
@@ -7499,6 +7567,12 @@ class StepScanGui(QMainWindow):
             # Not modal: the sequence goes on.
             self.status_field_4.setText(f"Preview failed: {error}")
         self._step_scan_first_image = False
+
+    @Slot(object, object)
+    def _step_scan_image_partial(self, image, data):
+        """Show an image of the step scan while it is measured."""
+        if self._can_show_partial(data):
+            self._step_scan_image_measured(image, data)
 
     @Slot(object, float)
     def _step_scan_completed(self, sequence, elapsed_seconds):

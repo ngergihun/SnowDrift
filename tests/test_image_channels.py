@@ -8,7 +8,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -1746,6 +1746,83 @@ class ImageChannelTests(unittest.TestCase):
         depart = handler.depart = Mock()
         self.window._connection_succeeded(handler, context, None, None, depart)
         return handler
+
+    def _partial(self, rows, channels=("Z", "O2A")):
+        data = {}
+        for factor, name in enumerate(channels, 1):
+            values = factor * np.add.outer(np.arange(6.0) ** 2, np.arange(8.0))
+            values[rows:] = np.nan
+            data[name] = values
+        return data
+
+    def test_unmeasured_pixels_are_transparent(self):
+        preview = self.window.image_preview
+        preview.set_image_data(self._partial(2)["Z"], "Z")
+        # Row 0 is at the bottom.
+        self.assertEqual(preview.image.pixelColor(3, 5).alpha(), 255)
+        self.assertEqual(preview.image.pixelColor(3, 4).alpha(), 255)
+        self.assertEqual(preview.image.pixelColor(3, 3).alpha(), 0)
+
+    def test_the_image_is_shown_while_it_is_measured(self):
+        window, preview = self.window, self.window.image_preview
+        window.show()
+        self._connected_window()
+        proceed = threading.Event()
+        measurement = MagicMock()
+        measurement.__enter__.return_value = measurement
+        measurement.is_completed = True
+        measurement.data = self._partial(6)
+        measurement.wait_for_scan.side_effect = lambda: proceed.wait(5)
+        window.context.Logic.DefaultScanParameters = MagicMock()
+        with patch("step_scan_app.CustomWhiteLightScan", return_value=measurement), \
+             patch("step_scan_app.ScanProgressMonitor"), \
+             patch("step_scan_app.LiveImageMonitor") as monitor:
+            window.start_overview_map()
+            try:
+                self._process_until(lambda: measurement.wait_for_scan.called)
+                report = monitor.call_args.args[1]
+                report(self._partial(2))
+                self._process_until(lambda: preview.image_data is not None)
+                self.assertEqual(np.isfinite(preview.image_data).sum(), 16)
+                self.assertTrue(window.measurement_running())
+                # Another channel can be chosen meanwhile, and stays.
+                window.image_channel_selector.setCurrentText("O2A")
+                self.assertTrue(window.status_field_2.text().startswith("Measuring"))
+                preview.view_size, zoom = preview.view_size / 2, preview.view_size / 2
+                report(self._partial(3, ("Z",)))
+                report(self._partial(4))
+                self._process_until(lambda: np.isfinite(preview.image_data).sum() == 32)
+                self.assertEqual(preview.image_channel, "O2A")
+            finally:
+                proceed.set()
+            self._process_until(lambda: window._measurement_thread is None)
+        np.testing.assert_array_equal(preview.image_data, measurement.data["O2A"])
+        self.assertEqual(preview.view_size, zoom)
+        self.assertEqual(window.status_field_2.text(), "Measured: O2A")
+
+    def test_levelling_a_partial_image_uses_its_finished_lines(self):
+        window = self.window
+        window.line_level_button.setChecked(True)
+        window.plane_level_button.setChecked(True)
+        few = self._partial(2)["Z"]
+        self.assertIs(window._display_data(few), few)
+        partial = self._partial(5)["Z"]
+        partial[4, 3:] = np.nan
+        shown = window._display_data(partial)
+        self.assertEqual(shown.shape, partial.shape)
+        self.assertTrue(np.isfinite(shown[:4]).all())
+        self.assertTrue(np.isnan(shown[4:]).all())
+
+    def test_the_simulated_overview_builds_up(self):
+        window, preview = self.window, self.window.image_preview
+        window.simulated_overview_ms = 1500
+        window.show()
+        window.start_overview_map()
+        self._process_until(lambda: preview.image_data is not None)
+        self.assertTrue(window.measurement_running())
+        self.assertTrue(np.isnan(preview.image_data).any())
+        self._process_until(lambda: not window.measurement_running())
+        self.assertTrue(np.isfinite(preview.image_data).all())
 
     def test_the_tip_marker_follows_the_microscope_while_connected(self):
         window, preview = self.window, self.window.image_preview

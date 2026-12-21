@@ -12,6 +12,7 @@ or, offline, SimulatedStepScanner.
 """
 
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from threading import Event
@@ -277,11 +278,13 @@ class MicroscopeStepScanner:
         self.parameters = parameters
         # progress(fraction, remaining seconds) of the running scan.
         self.progress = progress
+        # partial(image, data so far) while an image is measured, if set.
+        self.partial = None
         self._measurement = None
         self._cancelled = Event()
 
     def __call__(self, image):
-        from scan_control import CustomWhiteLightScan, ScanProgressMonitor
+        from scan_control import CustomWhiteLightScan, LiveImageMonitor, ScanProgressMonitor
 
         if self._cancelled.is_set():
             raise StepScanStopped()
@@ -301,7 +304,11 @@ class MicroscopeStepScanner:
             TargetMillisecondsPerPixel=parameters.integration_time,
             LaserSourceTargetWavelength=default_parameters.LaserSourceTargetWavelength,
         )
-        with measurement as white_light:
+        partial = self.partial
+        live = nullcontext() if partial is None else LiveImageMonitor(
+            self.context, lambda data: partial(image, data)
+        )
+        with live, measurement as white_light:
             self._measurement = white_light
             try:
                 white_light.scan()
@@ -362,14 +369,18 @@ class SimulatedStepScanner:
         self.rng = np.random.default_rng(seed)
         self.drift = np.zeros(2)
         self.progress = progress
+        # partial(image, data so far) while an image is measured, if set.
+        self.partial = None
         self._cancelled = Event()
 
     def __call__(self, image):
-        from scipy.ndimage import shift
+        from scan_control import partial_image
 
+        data = self._drifted_data(image)
         duration = max(0.0, float(self.scan_seconds))
         elapsed = 0.0
         tick = 0.05
+        next_partial = 0.2
         while elapsed < duration:
             if self._cancelled.wait(min(tick, duration - elapsed)):
                 raise StepScanStopped()
@@ -377,8 +388,17 @@ class SimulatedStepScanner:
             if self.progress is not None:
                 fraction = min(1.0, elapsed / duration)
                 self.progress(fraction, max(0.0, duration - elapsed))
+            if self.partial is not None and next_partial <= elapsed < duration:
+                next_partial = elapsed + 0.2
+                self.partial(image, partial_image(data, elapsed / duration))
         if self._cancelled.is_set():
             raise StepScanStopped()
+        self.drift += self.drift_per_scan + self.rng.normal(0.0, self.noise, 2)
+        return data
+
+    def _drifted_data(self, image):
+        from scipy.ndimage import shift
+
         # Where the sample appears in the image: its drift minus how far the
         # image centre moved to follow it.
         # On a rotated scan the image axes are turned against the stage.
@@ -390,12 +410,10 @@ class SimulatedStepScanner:
             self.rotation,
         )
         pixels = (offset_y / self.pixel_y, offset_x / self.pixel_x)
-        data = {
+        return {
             name: shift(values, pixels, order=1, mode="nearest")
             for name, values in self.data.items()
         }
-        self.drift += self.drift_per_scan + self.rng.normal(0.0, self.noise, 2)
-        return data
 
     def cancel(self):
         self._cancelled.set()

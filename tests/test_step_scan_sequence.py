@@ -297,6 +297,40 @@ class MicroscopeStepScannerTests(unittest.TestCase):
         measurement.scan.assert_called_once()
         measurement.wait_for_scan.assert_called_once()
 
+    def test_reports_the_image_while_it_is_measured(self):
+        scanner, context = self._scanner()
+        measurement = MagicMock()
+        measurement.__enter__.return_value = measurement
+        reports, image = [], self._image()
+        scanner.partial = lambda *report: reports.append(report)
+        with patch("scan_control.CustomWhiteLightScan", return_value=measurement), \
+             patch("scan_control.ScanProgressMonitor"), \
+             patch("scan_control.LiveImageMonitor") as monitor:
+            # It watches before the scan starts.
+            measurement.scan.side_effect = lambda: monitor.return_value.__enter__.assert_called_once()
+            scanner(image)
+        self.assertIs(monitor.call_args.args[0], context)
+        monitor.call_args.args[1]("so far")
+        self.assertEqual(reports, [(image, "so far")])
+        measurement.scan.assert_called_once()
+
+    def test_simulated_scan_builds_up_the_measured_image(self):
+        parameters = StepScanParameters()
+        data = {"M1A": np.random.default_rng(1).random((20, 20))}
+        scanner, reports = SimulatedStepScanner(data, parameters, scan_seconds=0.6), []
+        scanner.partial = lambda *report: reports.append(report)
+        image = self._image()
+        result = scanner(image)["M1A"]
+        self.assertGreaterEqual(len(reports), 2)
+        counts = []
+        for reported, partial in reports:
+            self.assertIs(reported, image)
+            measured = np.isfinite(partial["M1A"])
+            counts.append(measured.sum())
+            np.testing.assert_array_equal(partial["M1A"][measured], result[measured])
+        self.assertEqual(counts, sorted(set(counts)))
+        self.assertLess(counts[-1], result.size)
+
     def test_incomplete_scan_fails(self):
         scanner, _ = self._scanner()
         measurement = MagicMock()

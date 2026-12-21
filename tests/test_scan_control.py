@@ -9,8 +9,10 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
+
 from scan_control import (
-    CustomWhiteLightScan, ScanProgressMonitor, TipPositionMonitor, TipStateMonitor, interferometer_range, neaSNOM,
+    CustomWhiteLightScan, LiveImageMonitor, ScanProgressMonitor, TipPositionMonitor, TipStateMonitor, interferometer_range, partial_image, neaSNOM,
     read_tip_state,
 )
 from step_scan_app import InstrumentConnectionWorker, InstrumentDisconnectWorker
@@ -597,6 +599,102 @@ class TipStateTests(unittest.TestCase):
         context.Logic.IsApproachingSample = True
         time.sleep(0.05)
         self.assertEqual(reports, ["contact", "retracted"])
+
+
+class FakePixels:
+    """Pixels of the live preview: only fetched while they are observed."""
+
+    class Event(list):
+        def __iadd__(self, handler):
+            self.append(handler)
+            return self
+
+        def __isub__(self, handler):
+            self.remove(handler)
+            return self
+
+    def __init__(self, values, count):
+        self.values = values
+        self.count = count
+        self.CollectionRangeChanged = self.Event()
+
+    @property
+    def IsObserved(self):
+        return bool(self.CollectionRangeChanged)
+
+    @property
+    def RawLoadedCount(self):
+        return self.count if self.IsObserved else 0
+
+
+class LiveImageMonitorTests(unittest.TestCase):
+    def setUp(self):
+        self.preview = SimpleNamespace(ScanParameters=SimpleNamespace(Uuid="old"), pixels={})
+        self.context = SimpleNamespace(Microscope=SimpleNamespace(Preview=self.preview))
+        # The .NET side: which channels have pixels, and their values.
+        for name, function in (
+            ("_pixels", lambda monitor, name: self.preview.pixels.get(name)),
+            ("_image", staticmethod(lambda pixels: pixels.values.copy())),
+        ):
+            patcher = patch.object(LiveImageMonitor, name, function)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _measure(self, count):
+        for name, factor in (("O2A", 1.0), ("Z", 10.0)):
+            values = np.full((3, 4), np.nan)
+            values.flat[:count] = factor * np.arange(count)
+            self.preview.pixels[name] = FakePixels(values, count)
+
+    def _wait(self, condition):
+        deadline = time.monotonic() + 3
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(condition())
+
+    def test_reports_the_image_of_the_new_scan_as_it_grows(self):
+        self._measure(12)
+        images = []
+        with LiveImageMonitor(self.context, images.append, interval=0.01):
+            time.sleep(0.05)
+            self.assertEqual(images, [])  # The scan shown before.
+            self._measure(0)
+            self.preview.ScanParameters.Uuid = "new"
+            time.sleep(0.05)
+            self.assertEqual(images, [])  # Nothing measured yet.
+            self._measure(5)
+            self._wait(lambda: images and np.isfinite(images[-1]["Z"]).sum() == 5)
+            count = len(images)
+            time.sleep(0.05)
+            self.assertEqual(len(images), count)  # Nothing added.
+            self._measure(9)
+            self._wait(lambda: np.isfinite(images[-1]["Z"]).sum() == 9)
+        self.assertEqual(sorted(images[-1]), ["O2A", "Z"])
+        np.testing.assert_array_equal(images[-1]["Z"][1], [40, 50, 60, 70])
+        # The channels are only fetched during the scan.
+        self.assertFalse(any(pixels.IsObserved for pixels in self.preview.pixels.values()))
+        reported = len(images)
+        self._measure(12)
+        time.sleep(0.05)
+        self.assertEqual(len(images), reported)
+
+    def test_an_error_ends_the_live_image_only(self):
+        self.preview.pixels = None
+        images = []
+        with patch("sys.stderr"), LiveImageMonitor(self.context, images.append, interval=0.01) as monitor:
+            self.preview.ScanParameters.Uuid = "new"
+            self._wait(lambda: not monitor._thread.is_alive())
+        with patch("sys.stderr"), LiveImageMonitor(SimpleNamespace(), images.append) as monitor:
+            self.assertIsNone(monitor._thread)
+        self.assertEqual(images, [])
+
+    def test_partial_image_leaves_the_rest_unmeasured(self):
+        data = {"Z": np.arange(12).reshape(3, 4)}
+        image = partial_image(data, 0.5)["Z"]
+        np.testing.assert_array_equal(image[0], [0, 1, 2, 3])
+        np.testing.assert_array_equal(np.isnan(image[1]), [False, False, True, True])
+        self.assertTrue(np.isnan(image[2]).all())
+        np.testing.assert_array_equal(partial_image(data, 1.0)["Z"], data["Z"])
 
 
 class TipPositionTests(unittest.TestCase):

@@ -2,6 +2,7 @@ import asyncio
 import math
 import os
 import sys
+import traceback
 from threading import Event, Thread
 from time import monotonic, sleep
 
@@ -234,6 +235,146 @@ class TipPositionMonitor(_TipMonitor):
             self.position = position
             self._callback(*position)
         return self.position
+
+
+# The channels of a white-light image shown while it is measured, in the order
+# in which the finished image lists them.
+IMAGE_CHANNELS = tuple(
+    f"{signal}{harmonic}{part}" for signal in "MO" for harmonic in range(5) for part in "AP"
+) + ("Z",)
+
+
+class LiveImageMonitor:
+    """Reports the image of a running white-light scan while it is measured,
+    from a background thread.
+
+    `callback(channels)` gets {"O2A": 2D array, ...} of the whole image every
+    `interval` s if pixels were added; those not measured yet are NaN. The
+    data is that of neaSCAN's own live preview, which fetches the new pixels
+    of the channels that are observed: those of IMAGE_CHANNELS while the scan
+    runs.
+
+    Enter it before the scan starts, so that the scan shown before is not
+    mistaken for it. An error ends the live image only: it is informative and
+    must never disturb the scan.
+    """
+
+    def __init__(self, context, callback, interval=0.5):
+        self._context = context
+        self._callback = callback
+        self._interval = interval
+        self._stop = Event()
+        self._thread = None
+        self._previous_scan = None
+        self._observed = []
+        # (scan, received pixels of every channel) of the last report.
+        self._reported = None
+
+    def __enter__(self):
+        try:
+            self._previous_scan = self._scan_id()
+        except Exception:
+            self._give_up()
+            return self
+        self._thread = Thread(target=self._run, name="LiveImageMonitor", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc_info):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+        return False
+
+    @staticmethod
+    def _give_up():
+        print("The live image is not available:", file=sys.stderr)
+        traceback.print_exc()
+
+    def _scan_id(self):
+        """Id of the scan in the live preview, or None."""
+        parameters = self._context.Microscope.Preview.ScanParameters
+        return None if parameters is None else str(parameters.Uuid)
+
+    @staticmethod
+    def _on_pixels_changed(*_args):
+        """Its subscription alone makes neaSCAN fetch a channel."""
+
+    def _pixels(self, name):
+        import Nea.Client.SharedDefinitions as nea
+
+        return self._context.Microscope.Preview.get_Item(nea.Channel.FromString(name))
+
+    def _received(self):
+        """{channel name: its pixels} of the channels that have data. Observes
+        those not observed yet."""
+        received = {}
+        for name in IMAGE_CHANNELS:
+            pixels = self._pixels(name)
+            if pixels is None:
+                continue
+            if not pixels.IsObserved:
+                pixels.CollectionRangeChanged += self._on_pixels_changed
+                self._observed.append(pixels)
+            if int(pixels.RawLoadedCount) > 0:
+                received[name] = pixels
+        return received
+
+    def _stop_observing(self):
+        observed, self._observed = self._observed, []
+        for pixels in observed:
+            try:
+                pixels.CollectionRangeChanged -= self._on_pixels_changed
+            except Exception:
+                pass
+
+    @staticmethod
+    def _image(pixels):
+        from nea_tools.utils.array_converter import as_numpy_array, observable_pixels_as_singles_array
+
+        size = pixels.Resolution
+        values = as_numpy_array(observable_pixels_as_singles_array(pixels))
+        return values.reshape(int(size.Height), int(size.Width))
+
+    def read(self):
+        """The image so far, or None if nothing was added since the last."""
+        scan = self._scan_id()
+        if scan is None or scan == self._previous_scan:
+            return None
+        received = self._received()
+        state = scan, {name: int(pixels.RawLoadedCount) for name, pixels in received.items()}
+        if not received or state == self._reported:
+            return None
+        images = {name: self._image(pixels) for name, pixels in received.items()}
+        self._reported = state
+        return images
+
+    def _run(self):
+        pause = self._interval
+        try:
+            while not self._stop.wait(pause):
+                started = monotonic()
+                images = self.read()
+                if images is not None and not self._stop.is_set():
+                    self._callback(images)
+                # Large images take longer to read: leave time for the scan.
+                pause = max(self._interval, 5.0 * (monotonic() - started))
+        except Exception:
+            self._give_up()
+        finally:
+            self._stop_observing()
+
+
+def partial_image(channels, fraction):
+    """The first `fraction` (0..1) of the pixels of an image, the others NaN:
+    what LiveImageMonitor reports, for simulated scans."""
+    result = {}
+    for name, values in channels.items():
+        image = np.array(values, dtype=float)
+        measured = int(min(max(float(fraction), 0.0), 1.0) * image.size)
+        image.reshape(-1)[measured:] = np.nan
+        result[name] = image
+    return result
 
 
 class ScanProgressMonitor:
