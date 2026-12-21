@@ -196,7 +196,9 @@ ACQUISITION_TAB_TOOLTIP = "Available on the Rapid Scan and Step Scan tabs"
 # Measurements do not approach the sample: they start only in contact.
 TIP_OUT_OF_CONTACT_MESSAGE = (
     "The tip is out of contact with the sample.\n\n"
-    "Approach the sample before starting the measurement."
+    "Approach the sample before starting the measurement.\n\n"
+    "neaSCAN may still show contact if another program retracted the tip. If so, "
+    "retract the tip in neaSCAN and approach again."
 )
 TIP_APPROACHING_MESSAGE = (
     "The tip is still approaching the sample.\n\n"
@@ -335,15 +337,9 @@ class InstrumentDisconnectWorker(QObject):
     def run(self):
         try:
             if self.handler is not None:
-                self.handler.close(depart=True)
-        except Exception as error:
-            try:
                 self.handler.close()
-            except Exception as fallback_error:
-                self.failed.emit(f"{error}\n\nFallback disconnect failed: {fallback_error}")
-            else:
-                self.failed.emit(f"{error}\n\nFallback SDK disconnect completed.")
-                self.disconnected.emit()
+        except Exception as error:
+            self.failed.emit(str(error))
         else:
             self.disconnected.emit()
         finally:
@@ -356,6 +352,8 @@ class SingleMeasurementWorker(QObject):
     finished = Signal()
     # Scan progress: fraction 0..1 and remaining seconds (None if unknown).
     progress = Signal(float, object)
+    # Spectrum averaged so far, finished averaging runs and their total.
+    partial = Signal(object, int, int)
 
     def __init__(
         self, handler, context, parameters, *, overview=False, reference=False,
@@ -408,6 +406,8 @@ class SingleMeasurementWorker(QObject):
             if not custom_scan and hasattr(scan_module, "Whitelight"):
                 measurement = scan_module.Whitelight(
                     PhysicalRangeM=(mirror_position, mirror_position),
+                    # No light source: the scan keeps the one active in neaSCAN.
+                    LaserSource=None,
                     **scan_parameters,
                 )
             else:
@@ -445,7 +445,7 @@ class SingleMeasurementWorker(QObject):
             self.handler, self.context, "Single_Fourier",
             self.parameters.scanner_position_x, self.parameters.scanner_position_y,
             self.fourier_parameters, rotation=self.parameters.rotation,
-            progress=self.progress.emit,
+            progress=self.progress.emit, partial=self.partial.emit,
         )
         self.measured.emit(result, time() - start)
 
@@ -574,8 +574,12 @@ class RapidScanSequenceWorker(SequenceWorker):
     """Runs a (drift-corrected) rapid scan in a worker thread. Points whose
     keys are passed to skip_points() before their turn are left out."""
 
+    # Step, its spectrum averaged so far, finished averaging runs and total.
+    step_partial = Signal(object, object, int, int)
+
     def __init__(self, sequence, point_scanner, reference_scanner=None):
         super().__init__(sequence, [point_scanner, reference_scanner])
+        point_scanner.partial = self.step_partial.emit
         self._skipped = set()
         self._skipped_lock = threading.Lock()
 
@@ -2295,7 +2299,7 @@ def read_simulated_spectrum(path):
     spectra = {name: np.asarray(values, dtype=float) for name, values in data.items()}
     if not any(name not in SPECTRUM_AXIS_COLUMNS for name in spectra):
         raise ValueError("No spectral channels found in the file.")
-    return {"interferograms": None, "spectra": spectra}
+    return {"spectra": spectra}
 
 
 def read_reference_spectrum(path):
@@ -2313,6 +2317,23 @@ def read_reference_spectrum(path):
         raise ValueError("No spectral channels found in the file.")
     description = params.get("Description") if hasattr(params, "get") else None
     return {"name": str(description or path.stem), "spectra": spectra, "path": path, "source": path.name}
+
+
+def is_spectrum(data):
+    """Whether `data` holds a signal channel of a spectrum, i.e. more than
+    axes."""
+    return bool(data) and any(name not in SPECTRUM_AXIS_COLUMNS for name in data)
+
+
+def fourier_result_channels(result):
+    """(channels, problem) of a Fourier scan result: its spectrum and "", or,
+    without a spectrum, {} and the reason."""
+    if not hasattr(result, "get"):
+        return {}, "no data"
+    spectra = result.get("spectra")
+    if is_spectrum(spectra):
+        return spectra, ""
+    return {}, result.get("spectrum_error") or "the scan returned no spectral channels"
 
 
 def spectrum_datatype(channel):
@@ -4829,6 +4850,9 @@ class StepScanGui(QMainWindow):
         self.simulated_rapid_point_ms = SIMULATED_RAPID_POINT_MS
         self.rapid_scan_sequence = None
         self.rapid_point_repeats = {}
+        # Measurements of the rapid scan without a spectrum, and why.
+        self.rapid_missing_spectra = 0
+        self.rapid_spectrum_problem = ""
         self._rapid_sources = {}
         self._rapid_measuring = None
         # Offline acquisitions take simulated time and show their progress.
@@ -4856,7 +4880,7 @@ class StepScanGui(QMainWindow):
 
     def closeEvent(self, event):
         if self._running_sequence is not None and self._measurement_worker is not None:
-            # Cancel the running scan and depart before the window goes away.
+            # Cancel the running scan before the window goes away.
             self._measurement_worker.request_stop()
             if self._measurement_thread is not None:
                 self._measurement_thread.wait(30000)
@@ -5807,13 +5831,13 @@ class StepScanGui(QMainWindow):
         return (amplitudes or channels or [""])[0]
 
     def _plot_spectrum(self, result):
-        """Show a Fourier measurement result as the only spectrum."""
-        data = result.get("spectra") or result.get("interferograms") or {}
-        if not hasattr(data, "get"):
-            data = {}
+        """Show a Fourier measurement result as the only spectrum. Returns
+        why there is no spectrum, or ""."""
+        data, problem = fourier_result_channels(result)
         self.parameter_panel.set_point_marker_colors({})
         self.image_preview.set_highlight_colors({})
         self._plot_spectra([("", data, None)])
+        return problem
 
     @Slot(list)
     def _plot_selected_point_spectra(self, rows, rescale_unlocked=True):
@@ -5891,7 +5915,7 @@ class StepScanGui(QMainWindow):
 
     def _points_with_spectra(self, rows):
         spectra = self.image_preview.point_spectra()
-        return [row for row in rows if 0 <= row < len(spectra) and spectra[row] is not None]
+        return [row for row in rows if 0 <= row < len(spectra) and is_spectrum(spectra[row])]
 
     @Slot(list)
     def _update_add_reference_button(self, rows):
@@ -6318,6 +6342,7 @@ class StepScanGui(QMainWindow):
             return
 
         self._measurement_label = label
+        self.status_field_4.setToolTip("")
         self._measurement_parameters = parameters
         self._measurement_is_fourier = fourier_parameters is not None
         if fourier_parameters:
@@ -6350,6 +6375,7 @@ class StepScanGui(QMainWindow):
         self._measurement_thread.started.connect(self._measurement_worker.run)
         self._measurement_worker.measured.connect(self._single_measurement_succeeded)
         self._measurement_worker.progress.connect(self._show_measurement_progress)
+        self._measurement_worker.partial.connect(self._single_measurement_partial)
         self._measurement_worker.failed.connect(self._single_measurement_failed)
         self._measurement_worker.finished.connect(self._measurement_thread.quit)
         self._measurement_worker.finished.connect(self._measurement_worker.deleteLater)
@@ -6361,14 +6387,31 @@ class StepScanGui(QMainWindow):
     def _show_measurement_progress(self, fraction, remaining_seconds):
         self.status_field_3.setText(format_progress(fraction, remaining_seconds))
 
+    def _plot_partial_spectrum(self, name, spectra, done, total):
+        """Show the spectrum averaged over the `done` finished runs of a
+        running measurement of `total` runs."""
+        self.parameter_panel.set_point_marker_colors({})
+        self.image_preview.set_highlight_colors({})
+        self._plot_spectra([(f"{name} ({done}/{total} runs)".strip(), spectra, None)])
+
+    @Slot(object, int, int)
+    def _single_measurement_partial(self, spectra, done, total):
+        self._plot_partial_spectrum("", spectra, done, total)
+        self.status_field_2.setText(f"Measuring: run {done}/{total} done")
+
     @Slot(object, float)
     def _single_measurement_succeeded(self, image_data, elapsed_seconds):
         if getattr(self, "_measurement_is_fourier", False):
             self.spectrum_data = image_data
-            self._plot_spectrum(image_data)
-            self.status_field_2.setText("Measured: Fourier spectrum")
+            problem = self._plot_spectrum(image_data)
+            self.status_field_2.setText(
+                "Measured: no spectrum" if problem else "Measured: Fourier spectrum"
+            )
             self.status_field_3.setText(f"Done in {format_duration(round(elapsed_seconds))}")
-            self.status_field_4.setText(f"{self._measurement_label} complete")
+            if problem:
+                self._show_missing_spectrum(f"{self._measurement_label}: spectrum missing", problem)
+            else:
+                self.status_field_4.setText(f"{self._measurement_label} complete")
             return
         selected_channel = self.image_channel_selector.currentText()
         try:
@@ -6387,6 +6430,12 @@ class StepScanGui(QMainWindow):
             self.status_field_4.setText(f"{selected_channel} unavailable; showing {channel}")
         else:
             self.status_field_4.setText(f"{self._measurement_label} complete")
+
+    def _show_missing_spectrum(self, text, problem):
+        """Report a missing spectrum in the status bar, with the reason
+        (which can be long) as its tooltip."""
+        self.status_field_4.setText(text)
+        self.status_field_4.setToolTip(problem)
 
     def _clear_rapid_scan(self):
         """Start the Rapid Scan afresh on a new overview: its points (with
@@ -6555,8 +6604,7 @@ class StepScanGui(QMainWindow):
         self._start_tip_monitor(context)
 
     def _start_tip_monitor(self, context):
-        """Follow the tip state live while connected (and through the
-        departure on disconnect)."""
+        """Follow the tip state live while connected."""
         self._stop_tip_monitor()
         self._tip_monitor = TipStateMonitor(context, self.tip_state_changed.emit).start()
 
@@ -6601,6 +6649,7 @@ class StepScanGui(QMainWindow):
             self.status_field_4.setText("Measurement in progress")
             return
 
+        self._tip_left_in_contact = self.tip_state == TIP_IN_CONTACT
         self.connection_status.setText("Disconnecting...")
         self.status_field_4.setText("")
         self.connect_action.setEnabled(False)
@@ -6623,7 +6672,10 @@ class StepScanGui(QMainWindow):
     def _disconnect_succeeded(self):
         self._clear_connection_state()
         self.connection_status.setText("Disconnected")
-        self.status_field_4.setText("Disconnected")
+        # Disconnecting does not retract the tip.
+        self.status_field_4.setText(
+            "Disconnected, tip still in contact" if self._tip_left_in_contact else "Disconnected"
+        )
 
     @Slot(str)
     def _disconnect_failed(self, message):
@@ -6800,7 +6852,8 @@ class StepScanGui(QMainWindow):
             try:
                 spectrum = read_simulated_spectrum(SIMULATED_SPECTRUM_FILE)
                 point_scanner = SimulatedRapidScanner(
-                    spectrum, scan_seconds=self.simulated_rapid_point_ms / 1000.0
+                    spectrum, scan_seconds=self.simulated_rapid_point_ms / 1000.0,
+                    runs=rapid["averaging"],
                 )
                 if drift_corrected:
                     data, recorded = read_simulated_overview(SIMULATED_OVERVIEW_FILE, reference)
@@ -6845,6 +6898,9 @@ class StepScanGui(QMainWindow):
 
         # The listed points are measured afresh: earlier spectra are dropped.
         self.rapid_point_repeats = {key: [] for key in self._rapid_sources}
+        self.rapid_missing_spectra = 0
+        self.rapid_spectrum_problem = ""
+        self.status_field_4.setToolTip("")
         self._rapid_measuring = None
         for overlay, index in sources:
             overlay.get("spectra", {}).pop(index, None)
@@ -6867,6 +6923,7 @@ class StepScanGui(QMainWindow):
             + (f" \u00b7 {references} drift references" if references else "")
         )
         preview.points_changed.connect(self._rapid_points_changed)
+        worker.step_partial.connect(self._rapid_step_partial)
         self._start_sequence_worker(
             "rapid", worker, self._rapid_step_started, self._rapid_step_measured,
             self._rapid_scan_completed, self._rapid_scan_stopped,
@@ -7021,9 +7078,21 @@ class StepScanGui(QMainWindow):
         source = self._rapid_point_source(step)
         if source is not None and preview.set_point_state(*source, POINT_MEASURING):
             self._rapid_measuring = step.point.key
+        self.status_field_2.setText(self._rapid_step_text(step))
+
+    def _rapid_step_text(self, step):
         repeats = self.rapid_scan_sequence.repeats if self.rapid_scan_sequence else 1
         passes = f" \u00b7 pass {step.repeat}/{repeats}" if repeats > 1 else ""
-        self.status_field_2.setText(f"Measuring: {step.point.name}{passes}")
+        return f"Measuring: {step.point.name}{passes}"
+
+    @Slot(object, object, int, int)
+    def _rapid_step_partial(self, step, spectra, done, total):
+        """Show a point's spectrum after each averaging run. The point keeps
+        only the finished measurement."""
+        if self._rapid_measuring != step.point.key:
+            return
+        self._plot_partial_spectrum(step.point.name, spectra, done, total)
+        self.status_field_2.setText(f"{self._rapid_step_text(step)} \u00b7 run {done}/{total} done")
 
     @Slot(object, object)
     def _rapid_step_measured(self, step, data):
@@ -7038,14 +7107,22 @@ class StepScanGui(QMainWindow):
                 )
             return
         self._rapid_measuring = None
-        spectrum = data.get("spectra") or data.get("interferograms") if hasattr(data, "get") else None
-        if not spectrum:
-            return
+        spectrum, problem = fourier_result_channels(data)
+        if problem:
+            self.rapid_missing_spectra += 1
+            self.rapid_spectrum_problem = problem
+            self._show_missing_spectrum(f"{step.name}: spectrum missing", problem)
         repeats = self.rapid_point_repeats.setdefault(step.point.key, [])
+        source = self._rapid_point_source(step)
+        if not spectrum:
+            if source is not None:
+                self.image_preview.set_point_state(
+                    *source, POINT_MEASURED if repeats else POINT_PENDING
+                )
+            return
         repeats.append(spectrum)
         # The point shows the average of its spectra so far.
         average = average_spectra(repeats)
-        source = self._rapid_point_source(step)
         if source is not None and self.image_preview.set_point_state(*source, POINT_MEASURED, average):
             self.parameter_panel.set_point_marker_colors({})
             self.image_preview.set_highlight_colors({})
@@ -7073,6 +7150,13 @@ class StepScanGui(QMainWindow):
     def _rapid_scan_completed(self, sequence, elapsed_seconds):
         self._show_rapid_scan_summary(sequence)
         self.status_field_3.setText(f"Done in {format_duration(round(elapsed_seconds))}")
+        missing = self.rapid_missing_spectra
+        if missing:
+            self._show_missing_spectrum(
+                f"{self._measurement_label}: {missing} of {sequence.measured_points} spectra missing",
+                self.rapid_spectrum_problem,
+            )
+            return
         self.status_field_4.setText(
             f"{self._measurement_label} complete: {sequence.measured_points} spectra"
         )

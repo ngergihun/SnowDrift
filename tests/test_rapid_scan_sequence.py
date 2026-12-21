@@ -1,10 +1,11 @@
 import math
 import os
+import sys
 import threading
 import time
 import unittest
 from dataclasses import replace
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -14,13 +15,17 @@ from PySide6.QtCore import QPointF
 from PySide6.QtWidgets import QApplication
 
 from rapid_scan_sequence import (
+    OPTICAL_CHANNELS,
     POINT,
     REFERENCE,
     DriftCorrectedRapidScan,
+    LiveSpectrumMonitor,
     MicroscopeRapidScanner,
     RapidPoint,
     SimulatedRapidScanner,
     average_spectra,
+    fourier_scan,
+    load_spectra,
     rapid_scan_plan,
 )
 from step_scan_app import (
@@ -65,7 +70,7 @@ def reference_area(**values):
     return replace(area, **values)
 
 
-SPECTRUM = {"spectra": {"Wavenumber": np.arange(4.0), "O2A": np.ones(4)}, "interferograms": None}
+SPECTRUM = {"spectra": {"Wavenumber": np.arange(4.0), "O2A": np.ones(4)}}
 
 
 class FakePointScanner:
@@ -302,6 +307,212 @@ class AverageSpectraTests(unittest.TestCase):
         self.assertEqual(mixed["Note"], "x")
 
 
+class LoadSpectraTests(unittest.TestCase):
+    """The SDK's spectra hold only the Wavenumber axis if it cannot load them."""
+
+    AXIS_ONLY = {"Wavenumber": np.arange(4.0)}
+
+    def _load(self, spectra, pixels=None, error=None):
+        """load_spectra with a fake neaSCAN whose Fourier preview has `pixels`."""
+        parameters = SimpleNamespace(
+            WavenumberScaling=1.0, ResolutionDepth=8, PhysicalRangeM=SimpleNamespace(CenterLength=800.0)
+        )
+        self.source = Mock()
+        preview = Mock(ScanParameters=parameters)
+        preview.ForceLoading.side_effect = error
+        preview.get_Item.side_effect = lambda channel: {(0, 0): pixels}
+        shared, processing = ModuleType("Nea.Client.SharedDefinitions"), ModuleType("Nea.Client.Processing")
+        shared.Channel = SimpleNamespace(FromString=lambda name: name)
+        processing.FourierPreview = SimpleNamespace(CreateForFourier=lambda source: preview)
+        nea, client = ModuleType("Nea"), ModuleType("Nea.Client")
+        nea.Client, client.SharedDefinitions, client.Processing = client, shared, processing
+        sdk, utils = ModuleType("nea_tools"), ModuleType("nea_tools.utils")
+        sdk.__path__, utils.__path__ = [], []
+        sdk.database = SimpleNamespace(get_scan_by_id=lambda scan_id: ("parameters of", scan_id))
+        imports = ModuleType("nea_tools.utils._system_imports")
+        imports.NoCancellation = None
+        converter = ModuleType("nea_tools.utils.array_converter")
+        converter.as_numpy_array = np.asarray
+        context = SimpleNamespace(Database=SimpleNamespace(Preview=self.source))
+        with patch.dict(sys.modules, {
+            "Nea": nea, "Nea.Client": client, "Nea.Client.SharedDefinitions": shared,
+            "Nea.Client.Processing": processing, "nea_tools": sdk, "nea_tools.utils": utils,
+            "nea_tools.utils._system_imports": imports, "nea_tools.utils.array_converter": converter,
+        }), patch("sys.stderr"):
+            return load_spectra(SimpleNamespace(spectra=spectra, uuid="scan-id"), context)
+
+    def test_complete_spectra_are_not_loaded_again(self):
+        spectra = {**self.AXIS_ONLY, "O2A": np.ones(4)}
+        loaded, error = self._load(spectra)
+        self.assertIs(loaded, spectra)
+        self.assertEqual(error, "")
+        self.source.LoadScan.assert_not_called()
+
+    def test_missing_spectra_are_read_from_the_fourier_preview(self):
+        loaded, error = self._load(self.AXIS_ONLY, pixels=np.ones(8))
+        self.assertEqual(error, "")
+        # neaSCAN 2.2 loads a scan by its parameters, not by its id.
+        self.source.LoadScan.assert_called_once_with(("parameters of", "scan-id"))
+        np.testing.assert_allclose(loaded["O2A"], np.ones(8))
+        # The axis belongs to the zero-padded spectrum, not to the scan.
+        np.testing.assert_allclose(loaded["Wavenumber"], np.arange(8) * 1.5625)
+
+    def test_the_error_is_reported_if_no_channel_loads(self):
+        loaded, error = self._load(self.AXIS_ONLY, error=KeyError("no pixels"))
+        self.assertIsNone(loaded)
+        self.assertIn("O0A: KeyError", error)
+        self.assertIn("no pixels", error)
+
+
+class LiveSpectrumMonitorTests(unittest.TestCase):
+    """The spectrum after each averaging run, from a fake live preview."""
+
+    def setUp(self):
+        self.loaded = dict.fromkeys(("M", *OPTICAL_CHANNELS), 0)
+        self.source = SimpleNamespace(
+            ScanParameters=self._parameters("old"),
+            get_Item=lambda channel: SimpleNamespace(RawLoadedCount=self.loaded[channel]),
+        )
+        self.context = SimpleNamespace(Microscope=SimpleNamespace(Preview=self.source))
+        self.value = 0.0
+        self.preview = Mock(ScanParameters=SimpleNamespace(
+            WavenumberScaling=1.0, ResolutionDepth=8, PhysicalRangeM=SimpleNamespace(CenterLength=800.0)
+        ))
+        self.handlers = []
+        self.preview.get_Item.side_effect = lambda channel: FakePixels(self)
+        shared, processing = ModuleType("Nea.Client.SharedDefinitions"), ModuleType("Nea.Client.Processing")
+        shared.Channel = SimpleNamespace(FromString=lambda name: name)
+        processing.FourierPreview = SimpleNamespace(CreateForFourier=lambda source: self.preview)
+        nea, client = ModuleType("Nea"), ModuleType("Nea.Client")
+        nea.Client, client.SharedDefinitions, client.Processing = client, shared, processing
+        sdk, utils = ModuleType("nea_tools"), ModuleType("nea_tools.utils")
+        sdk.__path__, utils.__path__ = [], []
+        converter = ModuleType("nea_tools.utils.array_converter")
+        converter.as_numpy_array = np.asarray
+        modules = patch.dict(sys.modules, {
+            "Nea": nea, "Nea.Client": client, "Nea.Client.SharedDefinitions": shared,
+            "Nea.Client.Processing": processing, "nea_tools": sdk, "nea_tools.utils": utils,
+            "nea_tools.utils.array_converter": converter,
+        })
+        modules.start()
+        self.addCleanup(modules.stop)
+
+    @staticmethod
+    def _parameters(scan):
+        return SimpleNamespace(Uuid=scan, ResolutionDepth=4, DepthRuns=4)
+
+    def _receive(self, points):
+        self.loaded = dict.fromkeys(self.loaded, points)
+
+    def _monitor(self):
+        """A monitor that is read by hand instead of by its thread."""
+        monitor = LiveSpectrumMonitor(self.context, lambda *result: None)
+        monitor._previous_scan = monitor._scan_id()
+        return monitor
+
+    def test_each_finished_run_but_the_last_is_reported_once(self):
+        monitor = self._monitor()
+        # The scan before is still shown, with all of its runs.
+        self._receive(16)
+        self.assertIsNone(monitor.read())
+        self._receive(0)
+        self.source.ScanParameters = self._parameters("new")
+        reported = []
+        for points in range(17):
+            self._receive(points)
+            self.value = float(points // 4)
+            for _ in range(3):
+                result = monitor.read()
+                if result is not None:
+                    spectra, done, total = result
+                    reported.append((points, done, total, spectra["O2A"][0]))
+        self.assertEqual(reported, [(4, 1, 4, 1.0), (8, 2, 4, 2.0), (12, 3, 4, 3.0)])
+        # neaSCAN keeps the channels up to date while they are observed.
+        self.assertEqual(len(self.handlers), len(OPTICAL_CHANNELS))
+        monitor._close()
+        self.assertEqual(self.handlers, [])
+        self.preview.Dispose.assert_called_once_with()
+
+    def test_a_run_counts_once_every_channel_has_it(self):
+        monitor = self._monitor()
+        self.source.ScanParameters = self._parameters("new")
+        self._receive(4)
+        self.loaded["O4P"] = 3
+        self.assertEqual([monitor.read() for _ in range(3)], [None] * 3)
+        self.loaded["O4P"] = 4
+        monitor.read()
+        self.assertEqual(monitor.read()[1:], (1, 4))
+
+    def test_an_error_ends_the_live_spectra_only(self):
+        def broken(_channel):
+            raise RuntimeError("no preview")
+
+        reported = []
+        with patch("sys.stderr"), LiveSpectrumMonitor(self.context, reported.append, interval=0.01) as monitor:
+            self.source.get_Item = broken
+            self.source.ScanParameters = self._parameters("new")
+            monitor._thread.join(timeout=5.0)
+            self.assertFalse(monitor._thread.is_alive())
+        self.assertEqual(reported, [])
+        self.preview.Dispose.assert_called_once_with()
+
+    def test_fourier_scan_watches_the_runs_but_reads_no_interferograms(self):
+        class Measurement(Mock):
+            @property
+            def data(self):
+                raise AssertionError("The interferograms are not to be read.")
+
+        for averaging, watched in ((4, True), (1, False)):
+            measurement = Measurement(spectra=SPECTRUM["spectra"])
+            measurement.__enter__ = Mock(return_value=measurement)
+            measurement.__exit__ = Mock(return_value=False)
+            handler = SimpleNamespace(scan=SimpleNamespace(Fourier=Mock(return_value=measurement)))
+            context = SimpleNamespace(Logic=SimpleNamespace(DefaultScanParameters=SimpleNamespace(
+                Spawn=lambda: SimpleNamespace(LaserSourceTargetWavelength=None)
+            )))
+            rapid = dict(
+                interferometer_center=400.0, interferometer_distance=800.0, spectral_pixels=4,
+                averaging=averaging, integration_time=10.0,
+            )
+            partial = Mock()
+            with patch("scan_control.ScanProgressMonitor"), \
+                    patch("rapid_scan_sequence.LiveSpectrumMonitor") as monitor:
+                monitor.return_value.__enter__ = Mock()
+                monitor.return_value.__exit__ = Mock(return_value=False)
+                result = fourier_scan(handler, context, "P1", 1.0, 2.0, rapid, partial=partial)
+            self.assertEqual(result, {"spectra": SPECTRUM["spectra"], "spectrum_error": ""})
+            self.assertEqual(monitor.called, watched)
+
+
+class FakePixels:
+    """A channel of the fake Fourier preview; keeps who observes it."""
+
+    def __init__(self, test):
+        self.test = test
+
+    def __getitem__(self, _index):
+        return np.full(8, self.test.value)
+
+    @property
+    def CollectionRangeChanged(self):
+        test = self.test
+
+        class Event:
+            def __iadd__(self, handler):
+                test.handlers.append(handler)
+                return self
+
+            def __isub__(self, handler):
+                test.handlers.remove(handler)
+                return self
+
+        return Event()
+
+    @CollectionRangeChanged.setter
+    def CollectionRangeChanged(self, _event):
+        pass
+
+
 class ScannerTests(unittest.TestCase):
     def _step(self):
         return SimpleNamespace(name="P1_R2", x=12.5, y=40.25)
@@ -331,6 +542,8 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual((kwargs["ResolutionDepth"], kwargs["DepthRuns"]), (512, 3))
         self.assertEqual(kwargs["TargetMillisecondsPerPixel"], 10.2)
         self.assertAlmostEqual(kwargs["Angle"], math.pi / 2)
+        # No source: the SDK keeps the one active in neaSCAN.
+        self.assertIsNone(kwargs["LaserSource"])
         self.assertIs(result["spectra"], measurement.spectra)
         measurement.scan.assert_called_once_with()
 
@@ -502,6 +715,64 @@ class RapidScanGuiTests(unittest.TestCase):
         # Points can be edited again, and the tip was not moved.
         self.assertTrue(preview.overlay_editing_enabled)
         self.assertEqual(window.tip_status.text(), "Tip: —")
+
+    def test_missing_spectra_are_reported(self):
+        window = self.window
+        window.parameter_panel.rapid_drift_enabled.setChecked(False)
+        result = {"spectra": None, "spectrum_error": "O0A: KeyError: no pixels"}
+        window.parameter_panel.rapid_averaging.setValue(1)
+        with patch("step_scan_app.read_simulated_spectrum", return_value=result):
+            self._run()
+        self.assertEqual(
+            window.status_field_4.text(), "Rapid scan (simulated): 4 of 4 spectra missing"
+        )
+        self.assertIn("no pixels", window.status_field_4.toolTip())
+        # The points are not left measuring, and have nothing to refer to.
+        self.assertEqual(window.image_preview.point_statuses(), [POINT_PENDING] * 4)
+        self.assertEqual(window._points_with_spectra(range(4)), [])
+        # The next complete scan clears the report.
+        self._run()
+        self.assertEqual(window.status_field_4.text(), "Rapid scan (simulated) complete: 4 spectra")
+        self.assertEqual(window.status_field_4.toolTip(), "")
+        self.assertEqual(window._points_with_spectra(range(4)), [0, 1, 2, 3])
+
+    def test_a_wavenumber_axis_alone_is_no_spectrum(self):
+        self.assertTrue(self.window._plot_spectrum({"spectra": {"Wavenumber": np.arange(4.0)}}))
+
+    def test_the_spectrum_is_shown_after_each_averaging_run(self):
+        window = self.window
+        window.parameter_panel.rapid_drift_enabled.setChecked(False)
+        window.parameter_panel.rapid_averaging.setValue(4)
+        window.simulated_rapid_point_ms = 400
+        shown, original = [], window._rapid_step_partial
+
+        def record(step, spectra, done, total):
+            original(step, spectra, done, total)
+            shown.append((
+                step.point.name, done, total, window._spectrum_curves[0][0],
+                window.status_field_2.text(), window.image_preview.point_spectra()[0],
+            ))
+
+        with patch.object(StepScanGui, "_rapid_step_partial", lambda _self, *args: record(*args)):
+            self._run()
+        first = [entry for entry in shown if entry[0] == shown[0][0]]
+        self.assertEqual([entry[1:3] for entry in first], [(1, 4), (2, 4), (3, 4)])
+        name = first[0][0]
+        self.assertEqual(first[1][3], f"{name} (2/4 runs)")
+        self.assertEqual(first[1][4], f"Measuring: {name} \u00b7 run 2/4 done")
+        # The point gets the finished spectrum only.
+        self.assertIsNone(first[2][5])
+        self.assertEqual(window.image_preview.point_statuses(), [POINT_MEASURED] * 4)
+        self.assertNotIn("runs", window._spectrum_curves[0][0])
+
+    def test_a_late_partial_spectrum_does_not_replace_the_finished_one(self):
+        window = self.window
+        window.parameter_panel.rapid_drift_enabled.setChecked(False)
+        self._run()
+        curves = window._spectrum_curves
+        step = SimpleNamespace(point=SimpleNamespace(key="P1", name="P1"), repeat=1)
+        window._rapid_step_partial(step, SPECTRUM["spectra"], 1, 4)
+        self.assertIs(window._spectrum_curves, curves)
 
     def test_offline_drift_corrected_scan_repeats_points_and_follows_drift(self):
         window = self.window
@@ -704,6 +975,7 @@ class RapidScanGuiTests(unittest.TestCase):
         context = Mock()
         context.Logic.IsApproachingSample = False
         context.Logic.IsInContactWithSample = False
+        context.Microscope.IsRegulatorOutputEnabled = False
         window.handler, window.context = Mock(), context
         window.connected = True
         try:

@@ -21,8 +21,12 @@ MicroscopeStepScanner) or, offline, SimulatedRapidScanner.
 """
 
 import math
+import re
+import sys
+import traceback
+from contextlib import nullcontext
 from dataclasses import dataclass
-from threading import Event
+from threading import Event, Thread
 
 import numpy as np
 
@@ -31,6 +35,10 @@ from step_scan_sequence import DRIFT_CHANNEL, StepScanStopped, measure_drift
 
 POINT = "point"
 REFERENCE = "reference"
+# Optical signal channels of a Fourier scan: O0A, O0P, ... (harmonic, then
+# amplitude or phase).
+OPTICAL_CHANNEL = re.compile(r"O\dA|O\dP")
+OPTICAL_CHANNELS = tuple(f"O{harmonic}{part}" for harmonic in range(5) for part in "AP")
 
 
 @dataclass
@@ -262,12 +270,220 @@ class DriftCorrectedRapidScan:
         return self
 
 
-def fourier_scan(handler, context, step_name, x, y, rapid, *, rotation=0.0, progress=None, started=None):
+def has_optical_channel(data):
+    """Whether `data` ({channel: values}) holds any optical signal channel,
+    not just axes such as Wavenumber."""
+    return isinstance(data, dict) and any(OPTICAL_CHANNEL.fullmatch(str(name)) for name in data)
+
+
+def _fourier_channels(preview, load):
+    """({channel: values}, error) of neaSCAN's Fourier `preview`, with the
+    Wavenumber axis (cm^-1). `load(channel)` is called before a channel is
+    read. Channels without values are left out; without any channel, `error`
+    tells the first reason.
+
+    The spectrum is zero-padded, so its axis has the preview's number of
+    points, not the scan's.
+    """
+    import Nea.Client.SharedDefinitions as nea
+    from nea_tools.utils.array_converter import as_numpy_array
+
+    spectra, reason = {}, ""
+    for name in OPTICAL_CHANNELS:
+        try:
+            channel = nea.Channel.FromString(name)
+            load(channel)
+            values = np.array(as_numpy_array(preview.get_Item(channel)[0, 0]), dtype=float)
+            if values.size:
+                spectra[name] = values
+        except Exception as error:
+            if not reason:
+                reason = f"{name}: {type(error).__name__}: {error}"
+                print(f"Spectrum channel {name} could not be loaded:", file=sys.stderr)
+                traceback.print_exc()
+    if not spectra:
+        return {}, reason
+    parameters = preview.ScanParameters
+    resolution = parameters.WavenumberScaling * 1e4 / (4 * 2 * parameters.PhysicalRangeM.CenterLength)
+    return {"Wavenumber": np.arange(parameters.ResolutionDepth) * resolution, **spectra}, ""
+
+
+def read_fourier_spectra(context, scan_id):
+    """({channel: values}, error) of the finished Fourier scan `scan_id`,
+    computed by neaSCAN's Fourier preview.
+
+    Does what nea_tools.database.get_spectrum should: nea_tools 0.6.2 calls
+    LoadScan with the scan id and reads Pixels, but neaSCAN 2.2 expects the
+    scan parameters and gives the pixels per channel.
+    """
+    import Nea.Client.Processing as processing
+    from nea_tools import database
+    from nea_tools.utils._system_imports import NoCancellation
+
+    source = context.Database.Preview
+    source.LoadScan(database.get_scan_by_id(scan_id)).Wait()
+    preview = processing.FourierPreview.CreateForFourier(source)
+    return _fourier_channels(
+        preview, lambda channel: preview.ForceLoading(channel, NoCancellation, None).Wait()
+    )
+
+
+class LiveSpectrumMonitor:
+    """Reports the spectrum of a running Fourier scan after each of its
+    averaging runs, from a background thread.
+
+    `callback(spectra, done, total)` gets the spectrum averaged over the
+    `done` finished runs of `total`. The last run is not reported: the
+    finished scan's spectrum follows. neaSCAN computes the spectra as for its
+    own window: its Fourier preview of the scan being measured keeps the
+    observed channels up to date, using finished runs only. (ForceLoading
+    would follow the scan until it ends.)
+
+    Enter it before the scan starts, so that the scan shown before is not
+    mistaken for it. Errors end the live spectra only: they are informative
+    and must never disturb the scan.
+    """
+
+    def __init__(self, context, callback, interval=0.5):
+        self._context = context
+        self._callback = callback
+        self._interval = interval
+        self._stop = Event()
+        self._thread = None
+        self._previous_scan = None
+        self._scan = None
+        self._preview = None
+        self._observed = []
+        # Finished runs seen at the last look, and those reported.
+        self._seen = 0
+        self._reported = 0
+
+    def __enter__(self):
+        try:
+            self._previous_scan = self._scan_id()
+        except Exception:
+            traceback.print_exc()
+            return self
+        self._thread = Thread(target=self._run, name="LiveSpectrumMonitor", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc_info):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+        return False
+
+    def _scan_id(self):
+        """Id of the scan in neaSCAN's live preview, or None."""
+        parameters = self._context.Microscope.Preview.ScanParameters
+        return None if parameters is None else str(parameters.Uuid)
+
+    @staticmethod
+    def _on_pixels_changed(*_args):
+        """Its subscription alone makes neaSCAN keep a channel up to date."""
+
+    def _open(self, scan):
+        import Nea.Client.Processing as processing
+        import Nea.Client.SharedDefinitions as nea
+
+        self._scan, self._seen, self._reported = scan, 0, 0
+        self._preview = processing.FourierPreview.CreateForFourier(self._context.Microscope.Preview)
+        for name in OPTICAL_CHANNELS:
+            pixels = self._preview.get_Item(nea.Channel.FromString(name))
+            pixels.CollectionRangeChanged += self._on_pixels_changed
+            self._observed.append(pixels)
+
+    def _close(self):
+        preview, self._preview = self._preview, None
+        observed, self._observed = self._observed, []
+        for pixels in observed:
+            try:
+                pixels.CollectionRangeChanged -= self._on_pixels_changed
+            except Exception:
+                pass
+        if preview is not None:
+            preview.Dispose()
+
+    def _finished_runs(self):
+        """Number of runs that every channel has been received of."""
+        import Nea.Client.SharedDefinitions as nea
+
+        source = self._context.Microscope.Preview
+        received = min(
+            int(source.get_Item(nea.Channel.FromString(name)).RawLoadedCount)
+            for name in ("M", *OPTICAL_CHANNELS)
+        )
+        return received // int(source.ScanParameters.ResolutionDepth)
+
+    def read(self):
+        """(spectra, done, total) if another run has finished, else None."""
+        scan = self._scan_id()
+        if scan is None or scan == self._previous_scan:
+            return None
+        if scan != self._scan:
+            self._close()
+            self._open(scan)
+            return None
+        done = self._finished_runs()
+        total = int(self._context.Microscope.Preview.ScanParameters.DepthRuns)
+        # neaSCAN transforms a run just after receiving it: read the spectrum
+        # at the next look.
+        settled, self._seen = done == self._seen, done
+        if not settled or not self._reported < done < total:
+            return None
+        spectra, _ = _fourier_channels(self._preview, lambda channel: None)
+        if not has_optical_channel(spectra):
+            return None
+        self._reported = done
+        return spectra, done, total
+
+    def _run(self):
+        try:
+            while not self._stop.wait(self._interval):
+                result = self.read()
+                if result is not None and not self._stop.is_set():
+                    self._callback(*result)
+        except Exception:
+            print("The live spectrum is not available:", file=sys.stderr)
+            traceback.print_exc()
+        finally:
+            try:
+                self._close()
+            except Exception:
+                traceback.print_exc()
+
+
+def load_spectra(measurement, context):
+    """(spectra, error) of a finished Fourier scan.
+
+    The SDK's `spectra` skips every channel it cannot load without saying
+    so, and then holds only the Wavenumber axis. In that case they are read
+    with read_fourier_spectra. `spectra` is None if there is still no
+    optical channel, and `error` then tells the reason.
+    """
+    try:
+        spectra = getattr(measurement, "spectra", None)
+        if has_optical_channel(spectra):
+            return spectra, ""
+        spectra, reason = read_fourier_spectra(context, measurement.uuid)
+    except Exception as error:
+        traceback.print_exc()
+        return None, f"{type(error).__name__}: {error}"
+    if has_optical_channel(spectra):
+        return spectra, ""
+    return None, reason or "the SDK returned no spectral channels"
+
+
+def fourier_scan(handler, context, step_name, x, y, rapid, *, rotation=0.0, progress=None, started=None, partial=None):
     """A nano-FTIR spectrum (Fourier scan) at (x, y) um with the rapid-scan
     settings `rapid` (interferometer_center, interferometer_distance,
     spectral_pixels, averaging, integration_time). Returns
-    {"interferograms": ..., "spectra": ...}. `started(measurement)` is
-    called once the scan runs, so that it can be cancelled."""
+    {"spectra": ..., "spectrum_error": ...}; without any spectral channel,
+    spectra is None and spectrum_error tells why. The interferograms are not
+    read. `started(measurement)` is called once the scan runs, so that it can
+    be cancelled. `partial(spectra, done, total)` gets the spectrum averaged
+    so far after each averaging run but the last."""
     from scan_control import ScanProgressMonitor
 
     default_parameters = context.Logic.DefaultScanParameters.Spawn()
@@ -284,6 +500,8 @@ def fourier_scan(handler, context, step_name, x, y, rapid, *, rotation=0.0, prog
         TargetResolutionHeight=1,
         Angle=math.radians(rotation),
         TargetMillisecondsPerPixel=rapid["integration_time"],
+        # No light source: the scan keeps the one active in neaSCAN.
+        LaserSource=None,
         LaserSourceTargetWavelength=default_parameters.LaserSourceTargetWavelength,
         # (low, high) um: the SDK builds its Range from it.
         PhysicalRangeM=interferometer_range(
@@ -295,14 +513,13 @@ def fourier_scan(handler, context, step_name, x, y, rapid, *, rotation=0.0, prog
     with measurement as fourier:
         if started is not None:
             started(fourier)
-        fourier.scan()
-        with ScanProgressMonitor(fourier, context, progress or (lambda *_: None)):
-            fourier.wait_for_scan()
-        data = fourier.data
-        spectra = getattr(fourier, "spectra", None)
-    if not data:
-        raise RuntimeError(f"Spectrum {step_name} finished, but no data was returned.")
-    return {"interferograms": data, "spectra": spectra}
+        live = partial is not None and rapid["averaging"] > 1
+        with LiveSpectrumMonitor(context, partial) if live else nullcontext():
+            fourier.scan()
+            with ScanProgressMonitor(fourier, context, progress or (lambda *_: None)):
+                fourier.wait_for_scan()
+        spectra, spectrum_error = load_spectra(fourier, context)
+    return {"spectra": spectra, "spectrum_error": spectrum_error}
 
 
 class MicroscopeRapidScanner:
@@ -315,6 +532,8 @@ class MicroscopeRapidScanner:
         self.rotation = rotation
         # progress(fraction, remaining seconds) of the running spectrum.
         self.progress = progress
+        # partial(step, spectra, done, total) after each averaging run.
+        self.partial = None
         self._measurement = None
         self._cancelled = Event()
 
@@ -324,10 +543,12 @@ class MicroscopeRapidScanner:
     def __call__(self, step):
         if self._cancelled.is_set():
             raise StepScanStopped()
+        partial = self.partial
         try:
             result = fourier_scan(
                 self.handler, self.context, step.name, step.x, step.y, self.rapid,
                 rotation=self.rotation, progress=self.progress, started=self._started,
+                partial=None if partial is None else lambda *result: partial(step, *result),
             )
         finally:
             self._measurement = None
@@ -349,23 +570,31 @@ class MicroscopeRapidScanner:
 
 class SimulatedRapidScanner:
     """Offline stand-in for the point spectra: every spectrum takes
-    `scan_seconds` and returns the recorded `spectrum` result."""
+    `scan_seconds` and returns the recorded `spectrum` result, also after
+    each but the last of its averaging `runs`."""
 
-    def __init__(self, spectrum, *, scan_seconds=1.0, progress=None):
+    def __init__(self, spectrum, *, scan_seconds=1.0, runs=1, progress=None):
         self.spectrum = spectrum
         self.scan_seconds = scan_seconds
+        self.runs = max(1, int(runs))
         self.progress = progress
+        # partial(step, spectra, done, total) after each averaging run.
+        self.partial = None
         self._cancelled = Event()
 
     def __call__(self, step):
         duration = max(0.0, float(self.scan_seconds))
-        elapsed, tick = 0.0, 0.05
+        elapsed, tick, reported = 0.0, 0.05, 0
         while elapsed < duration:
             if self._cancelled.wait(min(tick, duration - elapsed)):
                 raise StepScanStopped()
             elapsed += tick
             if self.progress is not None:
                 self.progress(min(1.0, elapsed / duration), max(0.0, duration - elapsed))
+            done = int(self.runs * elapsed / duration)
+            if self.partial is not None and reported < done < self.runs:
+                reported = done
+                self.partial(step, dict(self.spectrum["spectra"]), done, self.runs)
         if self._cancelled.is_set():
             raise StepScanStopped()
         return {

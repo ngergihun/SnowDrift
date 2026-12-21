@@ -423,6 +423,7 @@ class StepScanGuiTests(unittest.TestCase):
         context = Mock()
         context.Logic.IsApproachingSample = False
         context.Logic.IsInContactWithSample = contact
+        context.Microscope.IsRegulatorOutputEnabled = contact
         return context
 
     def test_step_scan_out_of_contact_shows_error_and_does_not_start(self):

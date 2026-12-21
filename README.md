@@ -59,8 +59,8 @@ python step_scan_app.py
 The GUI can open without the neaSNOM SDK, but connecting to the instrument and measuring require the SDK and network access.
 The GUI starts with a dark theme and blue accent. Use **Menu > Light theme**
 to switch appearance and **Menu > Style** to choose an accent color.
-The GUI uses `scan_control.neaSNOM` to connect; SDK modules requiring the microscope context are imported after the connection is established. Disconnect retains the existing GUI behavior of departing the sample before disconnecting.
-If the SDK retains modules bound to a previous connection, reconnecting reports an error; restart the application before connecting again.
+The GUI uses `scan_control.neaSNOM` to connect; SDK modules requiring the microscope context are imported after the connection is established. Disconnect leaves the tip where it is: if it is in contact with the sample, it stays in contact until it is retracted in neaSCAN.
+The SDK modules are loaded again for each connection, so the GUI can reconnect without a restart.
 Single measurements use the SDK's `Whitelight` scan when available, otherwise `scan_control.CustomWhiteLightScan`. The custom fallback passes the wavelength parameter to the SDK scan-parameter setter.
 Without an instrument connection, the Overview Map Start button loads `test_image.gwy` through `pySNOM.readers.GwyReader` to simulate a measurement: the raw channels are shown as a channel dictionary (for example `Z`, `M1A`), and a `WhiteLightScanParameters` built from the file (position, size and pixels; other settings from the Overview Map fields) is stored with the image. The displayed image is always scaled using these stored parameters; the Overview Map fields are only read when a new overview measurement is started and never move or rescale an existing image. When a measurement is displayed, its area becomes the new default view (right-click resets to it); before any measurement the default is 5 × 5 µm centred on (50, 50) µm.
 

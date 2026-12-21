@@ -19,6 +19,28 @@ def _import_nea_tools():
     return nea_tools
 
 
+# The modules of nea_tools that connect; the others belong to a connection.
+_NEA_TOOLS_CONNECTION_MODULES = ("nea_tools", "nea_tools.utils", "nea_tools.utils.connect")
+
+
+def _forget_earlier_connection():
+    """Unload the nea_tools modules of an earlier connection, so that they are
+    imported again for the next one.
+
+    They take the microscope context when they are imported, and subscribe to
+    its events (e.g. ScanEnded), so they only ever work with that connection.
+    The connecting modules stay: they load .NET, which is possible only once.
+    """
+    for name in list(sys.modules):
+        if not name.startswith("nea_tools.") or name in _NEA_TOOLS_CONNECTION_MODULES:
+            continue
+        module = sys.modules.pop(name)
+        parent, _, attribute = name.rpartition(".")
+        # "from nea_tools import database" would find the old module here.
+        if vars(sys.modules.get(parent, object)).get(attribute) is module:
+            delattr(sys.modules[parent], attribute)
+
+
 def _load_nea_tools_connect_with_postponed_annotations():
     import __future__
     import importlib.machinery
@@ -108,14 +130,23 @@ TIP_RETRACTED = "retracted"
 
 
 def read_tip_state(context):
-    """The tip state from the SDK's Logic flags: approaching, in contact with
-    the sample, or neither, i.e. retracted / sample departed."""
-    logic = context.Logic
+    """The tip state: approaching, in contact with the sample, or neither,
+    i.e. retracted / sample departed.
+
+    The tip is only in contact while the Z regulator is on. The microscope
+    tells every connected program when that changes. The SDK's contact flag
+    alone is not enough: it stays set when another program (neaSCAN)
+    retracts the tip, and it can be missed when connecting in contact.
+    """
+    logic, microscope = context.Logic, context.Microscope
     if logic.IsApproachingSample:
         return TIP_APPROACHING
-    if logic.IsInContactWithSample:
+    if not microscope.IsRegulatorOutputEnabled:
+        return TIP_RETRACTED
+    if logic.IsInContactWithSample or microscope.IsRegulatorSetpointReachedZ:
         return TIP_IN_CONTACT
-    return TIP_RETRACTED
+    # The regulator is on, but has not reached the sample yet.
+    return TIP_APPROACHING
 
 
 class TipStateMonitor:
@@ -281,6 +312,7 @@ class neaSNOM():
         import nest_asyncio
 
         nea_tools = _import_nea_tools()
+        _forget_earlier_connection()
         owns_loop = False
         try:
             loop = asyncio.get_event_loop()
@@ -301,14 +333,6 @@ class neaSNOM():
         try:
             if context is None:
                 raise ConnectionError("The SDK did not return a microscope context.")
-            for name, module in list(sys.modules.items()):
-                if name == "nea_tools" or name.startswith("nea_tools."):
-                    previous_context = vars(module).get("context") if module else None
-                    if previous_context is not None and previous_context is not context:
-                        raise ConnectionError(
-                            f"{name} still references an earlier SDK connection. "
-                            "Restart the application before reconnecting."
-                        )
             import Nea.Client.SharedDefinitions as nea
             from nea_tools.logic import approach_sample, depart_sample, scan
         except Exception:
@@ -325,10 +349,10 @@ class neaSNOM():
         print('\nConnected to SNOM.')
         return True
 
-    def close(self, *, depart=False):
+    def close(self):
+        """Disconnect. The tip stays where it is: neaSCAN is not told when
+        another program retracts it, and would go on showing contact."""
         if self.connected:
-            if depart:
-                self.depart_sample()
             print('\nDisconnecting from neaServer!')
             self._nea_tools.disconnect()
             self.connected = False
@@ -406,6 +430,10 @@ class CustomWhiteLightScan:
         self._microscope = microscope
 
         self._scanparameters = self._microscope.context.Logic.DefaultScanParameters.Spawn()
+        # The defaults name a light source of an earlier scan, and the SDK
+        # would switch to it. Without one, the scan leaves the source that is
+        # active in neaSCAN as it is.
+        self._scanparameters.LaserSource = None
 
         self._scanmode = "Whitelight"
         self._scanparameters.ScanMode = self._microscope.nea.ScanMode.Whitelight

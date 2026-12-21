@@ -1,6 +1,7 @@
 import asyncio
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -36,7 +37,7 @@ class NeaSnomConnectionTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_connect_in_worker_thread_then_depart_and_disconnect(self):
+    def test_connect_in_worker_thread_then_disconnect_without_departure(self):
         context = SimpleNamespace(Logic=object())
         sdk = ModuleType("nea_tools")
         sdk.__path__ = []
@@ -88,9 +89,9 @@ class NeaSnomConnectionTests(unittest.TestCase):
                 self.assertIs(microscope.approach_sample, approach)
                 self.assertIs(microscope.scan, logic.scan)
                 self.assertEqual(connect_args, [("custom-host", "fingerprint", "dll-dir")])
-                microscope.close(depart=True)
+                microscope.close()
 
-        depart.assert_called_once_with()
+        depart.assert_not_called()
         sdk.disconnect.assert_called_once_with()
         self.assertFalse(microscope.connected)
         self.assertIsNone(microscope.context)
@@ -123,30 +124,61 @@ class NeaSnomConnectionTests(unittest.TestCase):
             with self.assertRaisesRegex(ConnectionError, "already active"):
                 microscope.connect_to_sensor()
 
-    def test_stale_sdk_context_is_rejected_and_disconnected(self):
-        stale = ModuleType("nea_tools.logic.scan")
-        stale.context = object()
-        sdk = SimpleNamespace(disconnect=Mock())
-
-        async def connect(*args):
-            return object()
-
-        sdk.connect = connect
-        loop = asyncio.new_event_loop()
-        microscope = neaSNOM("dll", "fingerprint")
-        with patch.dict(sys.modules, {
+    def test_reconnecting_imports_the_sdk_for_the_new_connection(self):
+        """A stand-in for nea_tools whose modules take the context when they
+        are imported, like the real ones."""
+        files = {
+            "__init__.py": "",
+            "utils/__init__.py": "",
+            "utils/connect.py": "loads = []",
+            "utils/events.py": "from neaspec import context\ncontext.subscribers.append(__name__)",
+            "database.py": "from neaspec import context",
+            "logic/__init__.py": "from . import scan\nfrom .approach import approach_sample, depart_sample",
+            "logic/scan.py": "from neaspec import context\nfrom ..utils import events",
+            "logic/approach.py": "from neaspec import context\n"
+                                 "def approach_sample(): return context\n"
+                                 "def depart_sample(): return context",
+        }
+        nea, client = ModuleType("Nea"), ModuleType("Nea.Client")
+        nea.Client, client.SharedDefinitions = client, ModuleType("Nea.Client.SharedDefinitions")
+        real_sdk = {name for name in sys.modules if name.split(".")[0] == "nea_tools"}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, {
+            "Nea": nea, "Nea.Client": client,
+            "Nea.Client.SharedDefinitions": client.SharedDefinitions,
             "nest_asyncio": SimpleNamespace(apply=Mock()),
-            "nea_tools.logic.scan": stale,
-        }):
-            with patch("scan_control._import_nea_tools", return_value=sdk):
-                with patch("scan_control.asyncio.get_event_loop", return_value=loop):
-                    try:
-                        with self.assertRaisesRegex(ConnectionError, "earlier SDK connection"):
-                            microscope.connect_to_sensor()
-                    finally:
-                        loop.close()
-        sdk.disconnect.assert_called_once_with()
-        self.assertFalse(microscope.connected)
+        }), patch.object(sys, "path", [folder, *sys.path]):
+            for name in real_sdk:
+                del sys.modules[name]
+            for name, source in files.items():
+                path = Path(folder, "nea_tools", name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source)
+            import nea_tools
+            import nea_tools.utils.connect as connecting
+
+            async def connect(*_args):
+                context = SimpleNamespace(subscribers=[])
+                sys.modules["neaspec"] = SimpleNamespace(context=context)
+                return context
+
+            nea_tools.connect = connect
+            nea_tools.disconnect = lambda: sys.modules.update(neaspec=SimpleNamespace(context=None))
+            microscope, contexts = neaSNOM("dll", "fingerprint"), []
+            for _ in range(3):
+                microscope.connect_to_sensor()
+                from nea_tools import database
+
+                context = microscope.context
+                contexts.append(context)
+                self.assertIs(database.context, context)
+                self.assertIs(microscope.scan.context, context)
+                self.assertIs(microscope.approach_sample(), context)
+                # The SDK listens to the events of the new connection.
+                self.assertEqual(context.subscribers, ["nea_tools.utils.events"])
+                microscope.close()
+            self.assertEqual(len({id(context) for context in contexts}), 3)
+            # .NET can be loaded only once.
+            self.assertIs(sys.modules["nea_tools.utils.connect"], connecting)
 
     def test_connection_worker_uses_microscope_wrapper(self):
         microscope = SimpleNamespace(
@@ -171,18 +203,23 @@ class NeaSnomConnectionTests(unittest.TestCase):
               microscope.approach_sample, microscope.depart_sample)],
         )
 
-    def test_disconnect_worker_retries_without_departure(self):
-        microscope = SimpleNamespace(close=Mock(side_effect=[RuntimeError("departure failed"), None]))
+    def _disconnect(self, close):
+        microscope = SimpleNamespace(close=close, depart_sample=Mock())
         worker = InstrumentDisconnectWorker(microscope)
         errors, disconnected = [], []
         worker.failed.connect(errors.append)
         worker.disconnected.connect(lambda: disconnected.append(True))
         worker.run()
-        self.assertEqual(microscope.close.call_count, 2)
-        microscope.close.assert_any_call(depart=True)
-        microscope.close.assert_called_with()
-        self.assertIn("departure failed", errors[0])
-        self.assertEqual(disconnected, [True])
+        close.assert_called_once_with()
+        microscope.depart_sample.assert_not_called()
+        return errors, disconnected
+
+    def test_disconnect_worker_leaves_the_tip(self):
+        self.assertEqual(self._disconnect(Mock()), ([], [True]))
+
+    def test_disconnect_worker_reports_an_error(self):
+        errors, disconnected = self._disconnect(Mock(side_effect=RuntimeError("no answer")))
+        self.assertEqual((errors, disconnected), (["no answer"], []))
 
     def test_custom_scan_unsubscribes_and_cancels_on_keyboard_interrupt(self):
         class Event:
@@ -222,6 +259,10 @@ class CustomWhiteLightScanTests(unittest.TestCase):
         self.scan._uuid = "first"
         self.scan._data = None
         self.scan._scan_ended = threading.Event()
+        # Asked for if a wait ends just before its timeout.
+        self.scan._microscope = SimpleNamespace(context=SimpleNamespace(
+            Logic=SimpleNamespace(get_IsScanning=lambda: False)
+        ))
 
     def test_wavelength_is_set_on_scan_parameters(self):
         params = SimpleNamespace(
@@ -237,8 +278,12 @@ class CustomWhiteLightScanTests(unittest.TestCase):
                 Range=SimpleNamespace,
             ),
         )
+        # The source of an earlier scan, as the SDK's defaults have it.
+        params.LaserSource = "Synchrotron A"
         CustomWhiteLightScan(microscope, mirror_pos=12, LaserSourceTargetWavelength=1.5)
         params.set_LaserSourceTargetWavelength.assert_called_once_with(1.5)
+        # No source: the SDK keeps the one active in neaSCAN.
+        self.assertIsNone(params.LaserSource)
         self.assertEqual((params.PhysicalRangeM.Low, params.PhysicalRangeM.High), (12, 12))
 
     def test_data_skips_missing_translations_and_retries_failed_reads(self):
@@ -483,21 +528,40 @@ class InterferometerRangeTests(unittest.TestCase):
         self.assertEqual(errors, [])
         # (low, high): the SDK's Fourier scan builds its Range from it.
         self.assertEqual(fourier.call_args.kwargs["PhysicalRangeM"], (450.0, 750.0))
+        # No source: the SDK keeps the one active in neaSCAN.
+        self.assertIsNone(fourier.call_args.kwargs["LaserSource"])
 
 
 class TipStateTests(unittest.TestCase):
-    def _context(self, approaching=False, contact=False):
-        return SimpleNamespace(Logic=SimpleNamespace(
-            IsApproachingSample=approaching, IsInContactWithSample=contact,
-        ))
+    def _context(self, approaching=False, contact=False, regulator=True, setpoint=False):
+        return SimpleNamespace(
+            Logic=SimpleNamespace(IsApproachingSample=approaching, IsInContactWithSample=contact),
+            Microscope=SimpleNamespace(
+                IsRegulatorOutputEnabled=regulator, IsRegulatorSetpointReachedZ=setpoint
+            ),
+        )
 
-    def test_tip_state_from_logic_flags(self):
+    def test_tip_state(self):
         self.assertEqual(read_tip_state(self._context(contact=True)), "contact")
         self.assertEqual(read_tip_state(self._context(approaching=True)), "approaching")
-        self.assertEqual(read_tip_state(self._context()), "retracted")
+        self.assertEqual(
+            read_tip_state(self._context(approaching=True, regulator=False)), "approaching"
+        )
+        self.assertEqual(read_tip_state(self._context(regulator=False)), "retracted")
+
+    def test_a_retraction_by_another_program_is_seen(self):
+        # The SDK's contact flag stays set.
+        self.assertEqual(read_tip_state(self._context(contact=True, regulator=False)), "retracted")
+
+    def test_contact_missed_by_the_sdk_is_seen(self):
+        self.assertEqual(read_tip_state(self._context(setpoint=True)), "contact")
+        # Another program is still approaching.
+        self.assertEqual(read_tip_state(self._context()), "approaching")
+        # The setpoint means nothing while the regulator is off.
+        self.assertEqual(read_tip_state(self._context(regulator=False, setpoint=True)), "retracted")
 
     def test_monitor_reports_first_state_and_changes_only(self):
-        context = self._context()
+        context = self._context(regulator=False)
         reports = []
         monitor = TipStateMonitor(context, reports.append)
         monitor.poll()
@@ -506,6 +570,7 @@ class TipStateTests(unittest.TestCase):
         monitor.poll()
         context.Logic.IsApproachingSample = False
         context.Logic.IsInContactWithSample = True
+        context.Microscope.IsRegulatorOutputEnabled = True
         monitor.poll()
         self.assertEqual(reports, ["retracted", "approaching", "contact"])
 
@@ -522,7 +587,7 @@ class TipStateTests(unittest.TestCase):
             deadline = time.monotonic() + 2
             while not reports and time.monotonic() < deadline:
                 time.sleep(0.01)
-            context.Logic.IsInContactWithSample = False
+            context.Microscope.IsRegulatorOutputEnabled = False
             deadline = time.monotonic() + 2
             while len(reports) < 2 and time.monotonic() < deadline:
                 time.sleep(0.01)

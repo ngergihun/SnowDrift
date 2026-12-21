@@ -96,7 +96,7 @@ class ImageChannelTests(unittest.TestCase):
         spectra = {"Row": np.zeros(8), "Wavenumber": wavenumber}
         for index, name in enumerate(channels):
             spectra[name] = np.full(8, float(index + 1))
-        return {"interferograms": {"M": np.arange(8.0)}, "spectra": spectra}
+        return {"spectra": spectra}
 
     def _plotted(self):
         items = self.window.spectrum_plot.getPlotItem().listDataItems()
@@ -327,6 +327,8 @@ class ImageChannelTests(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertIs(results[0][0], data)
         self.assertEqual(len(results[0]), 2)
+        # No source: the SDK keeps the one active in neaSCAN.
+        self.assertIsNone(handler.scan.Whitelight.call_args.kwargs["LaserSource"])
 
     def test_worker_uses_custom_scan_fallback_with_wavelength(self):
         data = {"Z": np.zeros((2, 2))}
@@ -919,7 +921,8 @@ class ImageChannelTests(unittest.TestCase):
             Logic=SimpleNamespace(
                 DefaultScanParameters=SimpleNamespace(Spawn=lambda: defaults),
                 IsApproachingSample=False, IsInContactWithSample=True,
-            )
+            ),
+            Microscope=SimpleNamespace(IsRegulatorOutputEnabled=True),
         )
         self.window.handler = handler
         self.window.context = context
@@ -1003,7 +1006,8 @@ class ImageChannelTests(unittest.TestCase):
             Logic=SimpleNamespace(
                 DefaultScanParameters=SimpleNamespace(Spawn=lambda: defaults),
                 IsApproachingSample=False, IsInContactWithSample=True,
-            )
+            ),
+            Microscope=SimpleNamespace(IsRegulatorOutputEnabled=True),
         )
         self.window.approach_sample = Mock()
         self.window.connected = True
@@ -1064,7 +1068,8 @@ class ImageChannelTests(unittest.TestCase):
             Logic=SimpleNamespace(
                 DefaultScanParameters=SimpleNamespace(Spawn=lambda: defaults),
                 IsApproachingSample=False, IsInContactWithSample=True,
-            )
+            ),
+            Microscope=SimpleNamespace(IsRegulatorOutputEnabled=True),
         )
         self.window.handler = handler
         self.window.context = context
@@ -1670,7 +1675,8 @@ class ImageChannelTests(unittest.TestCase):
         self.assertEqual(window.tip_status.text(), "Tip: \u2014")
 
         logic = SimpleNamespace(IsApproachingSample=False, IsInContactWithSample=False)
-        context = SimpleNamespace(Logic=logic)
+        microscope = SimpleNamespace(IsRegulatorOutputEnabled=False, IsRegulatorSetpointReachedZ=False)
+        context = SimpleNamespace(Logic=logic, Microscope=microscope)
         window._connection_succeeded(Mock(), context, None, None, None)
 
         def wait(state):
@@ -1686,13 +1692,46 @@ class ImageChannelTests(unittest.TestCase):
             self.assertIn("Approaching", window.tip_status.text())
             logic.IsApproachingSample = False
             logic.IsInContactWithSample = True
+            microscope.IsRegulatorOutputEnabled = True
             self.assertTrue(wait("contact"))
             self.assertIn("In contact", window.tip_status.text())
             self.assertIn("#22c55e", window.tip_status.text())
+            # neaSCAN retracts the tip: the SDK's contact flag stays set.
+            microscope.IsRegulatorOutputEnabled = False
+            self.assertTrue(wait("retracted"))
         finally:
             window._clear_connection_state()
         self.assertIsNone(window._tip_monitor)
         self.assertEqual(window.tip_status.text(), "Tip: \u2014")
+
+    def _process_until(self, condition, timeout=5.0):
+        # Not QTest.qWait: it holds the GIL, so a worker thread that finishes
+        # meanwhile can block for good.
+        deadline = time.monotonic() + timeout
+        while not condition() and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.01)
+        self.assertTrue(condition())
+
+    def test_disconnect_leaves_the_tip_and_says_so(self):
+        window = self.window
+        for contact, text in (
+            (True, "Disconnected, tip still in contact"), (False, "Disconnected"),
+        ):
+            with self.subTest(contact=contact):
+                context = SimpleNamespace(
+                    Logic=SimpleNamespace(IsApproachingSample=False, IsInContactWithSample=contact),
+                    Microscope=SimpleNamespace(IsRegulatorOutputEnabled=contact),
+                )
+                handler, depart = Mock(), Mock()
+                window._connection_succeeded(handler, context, None, None, depart)
+                self._process_until(lambda: window.tip_state is not None)
+                window.disconnect_requested()
+                self._process_until(lambda: window._disconnect_thread is None)
+                self.assertFalse(window.connected)
+                handler.close.assert_called_once_with()
+                depart.assert_not_called()
+                self.assertEqual(window.status_field_4.text(), text)
 
     def test_offline_acquisition_does_not_approach(self):
         window = self.window
@@ -1709,7 +1748,9 @@ class ImageChannelTests(unittest.TestCase):
             ),
         )
         self.window.handler = SimpleNamespace(connected=True, scan=None)
-        self.window.context = SimpleNamespace(Logic=logic)
+        self.window.context = SimpleNamespace(
+            Logic=logic, Microscope=SimpleNamespace(IsRegulatorOutputEnabled=approaching or contact)
+        )
         self.window.approach_sample = Mock()
         self.window.connected = True
         self.addCleanup(setattr, self.window, "connected", False)
