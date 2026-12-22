@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 from time import monotonic
 
 import startup_splash
+from collapsible import CollapsibleGroupBox
 
 if __name__ == "__main__":
     # Before the slow imports below, which are most of the startup time.
@@ -720,6 +721,8 @@ RAPID_POINTS_MAX_HEIGHT = 1200
 DEFAULT_VIEW_SIZE_UM = 5.0
 MIN_VIEW_SIZE_UM = 0.05
 MAX_VIEW_SIZE_UM = 100.0
+# Qt's largest widget size (QWIDGETSIZE_MAX): no maximum.
+QWIDGETSIZE_MAX = 16777215
 
 
 if pg is not None:
@@ -3426,7 +3429,7 @@ class LiveScanWindow(QDialog):
             self.interferogram_curve = self.interferogram_plot.plot([], [])
             self.spectrum_curve = self.spectrum_plot.plot([], [])
 
-        display_box = QGroupBox("Display")
+        display_box = CollapsibleGroupBox("Display")
         display = QFormLayout(display_box)
         self.channel_selector = QComboBox()
         self.channel_selector.addItems(OPTICAL_CHANNELS)
@@ -3435,11 +3438,11 @@ class LiveScanWindow(QDialog):
         self.channel_selector.currentTextChanged.connect(self._show_channel)
         display.addRow("Channel", self.channel_selector)
 
-        self.parameter_box = QGroupBox("Measurement")
+        self.parameter_box = CollapsibleGroupBox("Measurement")
         self.parameter_form = QFormLayout(self.parameter_box)
         self.parameter_labels = {}
 
-        progress_box = QGroupBox("Progress")
+        progress_box = CollapsibleGroupBox("Progress")
         progress = QFormLayout(progress_box)
         self.state_label, self.scan_label, self.run_label = QLabel(), QLabel(), QLabel()
         self.elapsed_label, self.remaining_label = QLabel(), QLabel()
@@ -3718,7 +3721,7 @@ class ParameterPanel(QWidget):
     def _build_sequence_drift_group(self):
         """Overall drift of the running step-scan sequence in x and y: the sum
         of the drifts measured up to each image."""
-        group = QGroupBox("Sequence drift")
+        group = CollapsibleGroupBox("Sequence drift")
         group.setObjectName("sequenceDrift")
         layout = QVBoxLayout(group)
         self.sequence_drift = DriftPlot("Image", self._theme_colors)
@@ -3792,7 +3795,7 @@ class ParameterPanel(QWidget):
         return self.tabs.tabText(self.tabs.currentIndex())
 
     def _build_scan_group(self):
-        group = QGroupBox("Scan parameters")
+        group = CollapsibleGroupBox("Scan parameters")
         form = QFormLayout(group)
         form.setVerticalSpacing(4)
 
@@ -3852,7 +3855,7 @@ class ParameterPanel(QWidget):
         return group
 
     def _build_sequence_group(self):
-        group = QGroupBox("Step-scan sequence")
+        group = CollapsibleGroupBox("Step-scan sequence")
         form = QFormLayout(group)
         form.setVerticalSpacing(4)
         # Labels centred on their fields, which are taller than the text.
@@ -3881,7 +3884,7 @@ class ParameterPanel(QWidget):
     def _build_sequence_info_group(self):
         """What the step-scan fields give: positions, spectral resolution and
         bandwidth, and the estimated measurement time."""
-        group = QGroupBox("Sequence info")
+        group = CollapsibleGroupBox("Sequence info")
         group.setObjectName("sequenceInfo")
         form = QFormLayout(group)
         form.setVerticalSpacing(6)
@@ -4000,7 +4003,7 @@ class ParameterPanel(QWidget):
         self.info_duration.setText(format_hms(info["seconds"]))
 
     def _build_rapid_scan_group(self):
-        group = QGroupBox("Rapid scan parameters")
+        group = CollapsibleGroupBox("Rapid scan parameters")
         form = QFormLayout(group)
         form.setVerticalSpacing(4)
 
@@ -4137,7 +4140,7 @@ class ParameterPanel(QWidget):
         self.rapid_interferometer_range.setText(f"{low:.2f} \u2013 {high:.2f} um")
 
     def _build_rapid_drift_group(self):
-        group = QGroupBox("Drift correction parameters")
+        group = CollapsibleGroupBox("Drift correction parameters")
         form = QFormLayout(group)
         form.setVerticalSpacing(4)
 
@@ -4173,7 +4176,7 @@ class ParameterPanel(QWidget):
         return group
 
     def _build_rapid_points_group(self):
-        group = QGroupBox("Measurement points")
+        group = CollapsibleGroupBox("Measurement points")
         layout = QVBoxLayout(group)
         self._rapid_points = []
         self._rapid_point_groups = []
@@ -4474,7 +4477,7 @@ class ParameterPanel(QWidget):
         ]
 
     def _build_reference_spectra_group(self):
-        group = QGroupBox("Reference spectra")
+        group = CollapsibleGroupBox("Reference spectra")
         layout = QVBoxLayout(group)
         self._reference_spectra = []
         self.reference_spectra_list = QListWidget()
@@ -4622,7 +4625,7 @@ class ParameterPanel(QWidget):
         self._update_reference_count()
 
     def _build_area_select_group(self):
-        group = QGroupBox("Drift reference")
+        group = CollapsibleGroupBox("Drift reference")
         form = QFormLayout(group)
         form.setVerticalSpacing(4)
 
@@ -5372,7 +5375,7 @@ class StepScanGui(QMainWindow):
         image_layout.setContentsMargins(8, 0, 8, 0)
         image_layout.setSpacing(12)
 
-        image_group = QGroupBox("Image")
+        image_group = CollapsibleGroupBox("Image")
         image_group.setObjectName("displayGroup")
         image_group_layout = QVBoxLayout(image_group)
         image_group_layout.setContentsMargins(9, 0, 9, 0)
@@ -5380,10 +5383,13 @@ class StepScanGui(QMainWindow):
         image_splitter = QSplitter(Qt.Vertical)
         image_splitter.setChildrenCollapsible(False)
         image_splitter.setHandleWidth(10)
-        image_splitter.addWidget(self._with_side_toolbar(image_group, self.overlay_toolbar))
-        image_splitter.addWidget(
-            self._with_side_toolbar(self._build_spectrum_group(), self.spectrum_toolbar)
-        )
+        spectrum_group = self._build_spectrum_group()
+        for group, toolbar in (
+            (image_group, self.overlay_toolbar), (spectrum_group, self.spectrum_toolbar)
+        ):
+            row = self._with_side_toolbar(group, toolbar)
+            image_splitter.addWidget(row)
+            self._fold_in_splitter(image_splitter, row, group, toolbar)
         image_splitter.setStretchFactor(0, 3)
         image_splitter.setStretchFactor(1, 1)
         image_layout.addWidget(image_splitter, 1)
@@ -5473,6 +5479,35 @@ class StepScanGui(QMainWindow):
     @property
     def reference_area_parameters(self):
         return self.parameter_panel.reference_area_parameters
+
+    @staticmethod
+    def _fold_in_splitter(splitter, row, group, toolbar):
+        """Let `group`, shown with `toolbar` in `row` of `splitter`, collapse
+        to its title bar: the other panes take the space, and expanding gives
+        the pane back the height it had."""
+        saved = {}
+
+        def changed(expanded):
+            index = splitter.indexOf(row)
+            if not expanded:
+                saved["height"] = splitter.sizes()[index]
+                # The toolbar is taller than the title bar.
+                toolbar.hide()
+                row.setMaximumHeight(group.header_height())
+                return
+            row.setMaximumHeight(QWIDGETSIZE_MAX)
+            toolbar.show()
+            sizes = splitter.sizes()
+            total = sum(sizes)
+            others = total - sizes[index]
+            height = min(saved.get("height", total // 2), total)
+            rest = total - height
+            splitter.setSizes([
+                height if i == index else (round(size * rest / others) if others else 0)
+                for i, size in enumerate(sizes)
+            ])
+
+        group.expanded_changed.connect(changed)
 
     @staticmethod
     def _with_side_toolbar(content, toolbar):
@@ -6105,7 +6140,7 @@ class StepScanGui(QMainWindow):
         return box
 
     def _build_spectrum_group(self):
-        group = QGroupBox("Spectrum")
+        group = CollapsibleGroupBox("Spectrum")
         group.setObjectName("displayGroup")
         layout = QVBoxLayout(group)
         layout.setContentsMargins(9, 0, 9, 0)
