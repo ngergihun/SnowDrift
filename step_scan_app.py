@@ -10,24 +10,27 @@ can still open on machines without the neaSNOM SDK.
 
 import sys
 import math
+import logging
 import threading
-import traceback
 import functools
 from pathlib import Path
 from dataclasses import dataclass, replace
 from time import monotonic
 
+import app_logging
 import startup_splash
 from collapsible import CollapsibleGroupBox
 
 if __name__ == "__main__":
+    # First, so that errors of the slow imports below are logged as well.
+    app_logging.setup_logging()
     # Before the slow imports below, which are most of the startup time.
     startup_splash.show_splash()
 
 import numpy as np
-from PySide6.QtCore import QLocale, QObject, QPoint, QPointF, QThread, QRectF, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QLocale, QObject, QPoint, QPointF, QThread, QRectF, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import (
-    QAction, QBrush, QColor, QIcon, QImage, QKeySequence, QShortcut, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QRegion,
+    QAction, QBrush, QColor, QDesktopServices, QIcon, QImage, QKeySequence, QShortcut, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QPolygonF, QRegion,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -112,6 +115,9 @@ try:
     import pyqtgraph as pg
 except ImportError:
     pg = None
+
+# step_scan_app, also when run as a script (__name__ is then "__main__").
+log = logging.getLogger("step_scan_app")
 
 # pySNOM is optional. On Python 3.9 pip installs a release that needs 3.10
 # (it uses match statements), which raises SyntaxError on import.
@@ -325,6 +331,7 @@ class InstrumentConnectionWorker(QObject):
             handler.connect_to_sensor()
             self.handler = handler
         except Exception as error:
+            log.exception("Connecting to %s failed", self.host)
             self.failed.emit(str(error))
         else:
             self.connected.emit(
@@ -353,6 +360,7 @@ class InstrumentDisconnectWorker(QObject):
             if self.handler is not None:
                 self.handler.close()
         except Exception as error:
+            log.exception("Disconnecting failed")
             self.failed.emit(str(error))
         else:
             self.disconnected.emit()
@@ -396,7 +404,7 @@ class SingleMeasurementWorker(QObject):
             try:
                 scan.cancel_scan()
             except Exception:
-                pass
+                log.warning("Cancelling the scan failed; it may still run", exc_info=True)
 
     def stop_requested(self):
         return self._stop.is_set()
@@ -471,6 +479,7 @@ class SingleMeasurementWorker(QObject):
 
             self.measured.emit(data, time() - start)
         except Exception as error:
+            log.exception("Measurement failed")
             self.failed.emit(str(error))
         finally:
             self.finished.emit()
@@ -562,7 +571,12 @@ class SequenceWorker(QObject):
         except StepScanStopped:
             outcome = ("stopped",)
         except Exception as error:
-            outcome = ("stopped",) if self._stop.is_set() else ("failed", str(error))
+            if self._stop.is_set():
+                log.info("Error while the sequence was stopping", exc_info=True)
+                outcome = ("stopped",)
+            else:
+                log.exception("Sequence failed")
+                outcome = ("failed", str(error))
         finally:
             if outcome is None:
                 outcome = ("failed", "The sequence was interrupted.")
@@ -4534,6 +4548,7 @@ class ParameterPanel(QWidget):
             try:
                 records.append(read_reference_spectrum(path))
             except Exception as error:
+                log.warning("Reference spectrum %s could not be read", path, exc_info=True)
                 errors.append(f"{Path(path).name}: {error}")
         loaded = self.add_reference_spectra(records)
         if errors:
@@ -5210,6 +5225,9 @@ class StepScanGui(QMainWindow):
         if self.measurement_running() and not self._confirm_abort_and_quit():
             event.ignore()
             return
+        if self.measurement_running():
+            log.warning("Quitting: %s aborted", self._measurement_label)
+        log.info("Main window closing")
         self._closing = True
         if self._measurement_worker is not None:
             # Cancel the running scan before the window goes away.
@@ -5265,8 +5283,7 @@ class StepScanGui(QMainWindow):
             try:
                 handler.close()
             except Exception:
-                print("Disconnecting failed:", file=sys.stderr)
-                traceback.print_exc()
+                log.exception("Disconnecting on close failed")
 
         # In a thread, so that the window closes even if this hangs.
         thread = threading.Thread(target=close, name="DisconnectOnClose", daemon=True)
@@ -5288,6 +5305,9 @@ class StepScanGui(QMainWindow):
         self.disconnect_action.triggered.connect(self.disconnect_requested)
         self.save_parameters_action.triggered.connect(self.save_parameters)
         self.quit_action.triggered.connect(self.close)
+        self.log_folder_action = QAction("Show log folder", self)
+        self.log_folder_action.setToolTip("Open the folder of the log files")
+        self.log_folder_action.triggered.connect(self.show_log_folder)
 
         menu.addAction(self.connect_action)
         menu.addAction(self.disconnect_action)
@@ -5306,7 +5326,22 @@ class StepScanGui(QMainWindow):
             self.style_menu.addAction(action)
             self.style_actions[name] = action
         menu.addSeparator()
+        menu.addAction(self.log_folder_action)
+        menu.addSeparator()
         menu.addAction(self.quit_action)
+
+    def show_log_folder(self):
+        """Open the folder of the log files in the file browser."""
+        folder = app_logging.log_dir()
+        if app_logging.log_file() is None or not folder.is_dir():
+            QMessageBox.information(
+                self, "Log folder",
+                f"There is no log file: logging to a file is not set up, or {folder} "
+                "cannot be written.",
+            )
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+            QMessageBox.information(self, "Log folder", f"The log files are in {folder}.")
 
     def _build_ui(self):
         self.parameter_panel = ParameterPanel()
@@ -6525,6 +6560,7 @@ class StepScanGui(QMainWindow):
         try:
             data, parameters = read_simulated_overview(SIMULATED_OVERVIEW_FILE, settings)
         except Exception as error:
+            log.warning("Recorded data could not be loaded", exc_info=True)
             self.status_field_4.setText("Simulated drift reference failed")
             QMessageBox.warning(self, label, f"Could not load simulated image: {error}")
             return
@@ -6565,6 +6601,7 @@ class StepScanGui(QMainWindow):
         try:
             data, parameters = read_simulated_overview(SIMULATED_OVERVIEW_FILE, settings)
         except Exception as error:
+            log.warning("Recorded data could not be loaded", exc_info=True)
             self.status_field_4.setText("Simulated overview failed")
             QMessageBox.warning(self, "Overview Map", f"Could not load simulated overview: {error}")
             return
@@ -6628,6 +6665,7 @@ class StepScanGui(QMainWindow):
             return fraction, max(0.0, duration_ms / 1000.0 - elapsed)
 
         self._simulated_finish = lambda: finish(monotonic() - started)
+        log.info("%s started", self._measurement_label)
         self.status_field_4.setText(f"{self._measurement_label} running")
         self._set_simulation_busy(True, progress)
         self._acquisition_timer.start(max(0, int(duration_ms)))
@@ -6660,6 +6698,7 @@ class StepScanGui(QMainWindow):
             )
             spectra = read_simulated_sequence_spectra(SIMULATED_SEQUENCE_FOLDER)
         except Exception as error:
+            log.warning("Recorded data could not be loaded", exc_info=True)
             self.status_field_4.setText("Recorded rapid scan failed")
             QMessageBox.warning(self, "Recorded rapid scan", f"Could not load it: {error}")
             return False
@@ -6705,6 +6744,7 @@ class StepScanGui(QMainWindow):
         try:
             result = read_simulated_spectrum(SIMULATED_SPECTRUM_FILE)
         except Exception as error:
+            log.warning("Recorded data could not be loaded", exc_info=True)
             self.status_field_4.setText("Simulated spectrum failed")
             QMessageBox.warning(self, "Measure Single", f"Could not load simulated spectrum: {error}")
             return
@@ -6756,9 +6796,11 @@ class StepScanGui(QMainWindow):
         try:
             state = read_tip_state(self.context)
         except Exception:
+            log.warning("Reading the tip state failed; using the last one known", exc_info=True)
             state = self.tip_state
         if state == TIP_IN_CONTACT:
             return True
+        log.warning("%s not started: the tip is not in contact (%s)", label, state)
         self._show_tip_state(state)
         self.status_field_4.setText("Tip out of contact")
         QMessageBox.critical(
@@ -6787,6 +6829,9 @@ class StepScanGui(QMainWindow):
         if not self._tip_in_contact(label):
             return
 
+        log.info("%s started: %s", label, parameters)
+        if fourier_parameters:
+            log.info("%s spectrum settings: %s", label, fourier_parameters)
         self._measurement_label = label
         self.status_field_4.setToolTip("")
         self._partial_image_shown = False
@@ -6892,6 +6937,7 @@ class StepScanGui(QMainWindow):
 
     @Slot(object, float)
     def _single_measurement_succeeded(self, image_data, elapsed_seconds):
+        log.info("%s complete in %.1f s", self._measurement_label, elapsed_seconds)
         if getattr(self, "_measurement_is_fourier", False):
             self.spectrum_data = image_data
             problem = self._plot_spectrum(image_data)
@@ -6915,6 +6961,7 @@ class StepScanGui(QMainWindow):
                 reset_view=not self._partial_image_shown,
             )
         except Exception as error:
+            log.exception("Showing the image failed")
             self.status_field_4.setText("Preview failed")
             QMessageBox.warning(self, "Preview failed", str(error))
             return
@@ -6942,7 +6989,9 @@ class StepScanGui(QMainWindow):
                 data, self._measurement_parameters, reset_view=not self._partial_image_shown
             )
         except Exception as error:
-            # Not modal: the scan goes on.
+            # Not modal: the scan goes on. Early images may have no values
+            # yet, so only in the log file.
+            log.debug("Showing the image so far failed", exc_info=True)
             self.status_field_4.setText(f"Preview failed: {error}")
         self._partial_image_shown = True
 
@@ -6966,6 +7015,7 @@ class StepScanGui(QMainWindow):
     def _show_missing_spectrum(self, text, problem):
         """Report a missing spectrum in the status bar, with the reason
         (which can be long) as its tooltip."""
+        log.warning("%s: %s", text, problem)
         self.status_field_4.setText(text)
         self.status_field_4.setToolTip(problem)
 
@@ -7011,6 +7061,7 @@ class StepScanGui(QMainWindow):
                 self._display_data(self._image_channels[channel]), channel
             )
         except Exception as error:
+            log.exception("Showing channel %s failed", channel)
             self.image_channel_selector.blockSignals(True)
             self.image_channel_selector.setCurrentText(self.image_preview.image_channel)
             self.image_channel_selector.blockSignals(False)
@@ -7057,6 +7108,7 @@ class StepScanGui(QMainWindow):
                 self._display_data(self._image_channels[channel]), channel
             )
         except Exception as error:
+            log.exception("Image processing failed")
             self._reset_corrections()
             self.status_field_4.setText("Image processing failed")
             QMessageBox.warning(self, "Image processing failed", str(error))
@@ -7078,6 +7130,7 @@ class StepScanGui(QMainWindow):
 
     @Slot(str)
     def _single_measurement_failed(self, message):
+        log.error("%s failed: %s", self._measurement_label, message)
         if self._closing:
             return
         if self._measurement_is_fourier and self.live_scan_window is not None:
@@ -7106,6 +7159,7 @@ class StepScanGui(QMainWindow):
             self.status_field_4.setText("Connection in progress")
             return
 
+        log.info("Connecting to %s", HOST)
         self.connection_status.setText("Connecting...")
         self.status_field_4.setText("")
         self.connect_action.setEnabled(False)
@@ -7145,6 +7199,7 @@ class StepScanGui(QMainWindow):
         self.approach_sample = approach_sample
         self.depart_sample = depart_sample
         self.connected = True
+        log.info("Connected to %s", HOST)
         self.connection_status.setText("Connected")
         self.status_field_4.setText(f"Connected to {HOST}")
         self.disconnect_action.setEnabled(True)
@@ -7203,6 +7258,10 @@ class StepScanGui(QMainWindow):
             return
 
         self._tip_left_in_contact = self.tip_state == TIP_IN_CONTACT
+        log.info(
+            "Disconnecting from %s%s", HOST,
+            ", the tip stays in contact" if self._tip_left_in_contact else "",
+        )
         self.connection_status.setText("Disconnecting...")
         self.status_field_4.setText("")
         self.connect_action.setEnabled(False)
@@ -7223,6 +7282,7 @@ class StepScanGui(QMainWindow):
 
     @Slot()
     def _disconnect_succeeded(self):
+        log.info("Disconnected from %s", HOST)
         self._clear_connection_state()
         self.connection_status.setText("Disconnected")
         # Disconnecting does not retract the tip.
@@ -7328,6 +7388,7 @@ class StepScanGui(QMainWindow):
                     data, parameters, scan_seconds=self.simulated_step_scan_ms / 1000.0
                 )
             except Exception as error:
+                log.warning("Recorded data could not be loaded", exc_info=True)
                 self.status_field_4.setText("Simulated step scan failed")
                 QMessageBox.warning(self, label, f"Could not load simulated image: {error}")
                 return
@@ -7335,6 +7396,10 @@ class StepScanGui(QMainWindow):
 
         worker = StepScanSequenceWorker(
             parameters, positions, scanner, purge_seconds=purge_seconds
+        )
+        log.info(
+            "%s started: %d images, mirror %.3f to %.3f um, purge %.0f s; image %s",
+            label, worker.sequence.total, positions[0], positions[-1], purge_seconds, parameters,
         )
         self._measurement_label = label
         self._measurement_is_fourier = False
@@ -7425,6 +7490,7 @@ class StepScanGui(QMainWindow):
                         data, alignment, scan_seconds=self.simulated_step_scan_ms / 1000.0
                     )
             except Exception as error:
+                log.warning("Recorded data could not be loaded", exc_info=True)
                 self.status_field_4.setText("Simulated rapid scan failed")
                 QMessageBox.warning(self, label, f"Could not load simulated data: {error}")
                 return
@@ -7471,6 +7537,13 @@ class StepScanGui(QMainWindow):
         preview.set_overlay_editing_enabled(False)
 
         worker = RapidScanSequenceWorker(sequence, point_scanner, reference_scanner)
+        log.info(
+            "%s started: %d points, %d spectra, %d drift references; spectrum settings %s",
+            label, len(points), sequence.point_measurements,
+            sequence.total - sequence.point_measurements, rapid,
+        )
+        if drift_corrected:
+            log.info("%s drift reference: %s", label, alignment)
         self.rapid_scan_sequence = sequence
         self._measurement_label = label
         self._measurement_is_fourier = True
@@ -7529,6 +7602,7 @@ class StepScanGui(QMainWindow):
         worker = self._measurement_worker
         if self._running_sequence is None or worker is None or worker.stop_requested():
             return
+        log.info("Stopping %s", self._measurement_label)
         worker.request_stop()
         self._set_acquisition_enabled(self.start_sequence_button, False)
         self.start_sequence_button.setText("Stopping\u2026")
@@ -7552,6 +7626,7 @@ class StepScanGui(QMainWindow):
 
     @Slot(str)
     def _sequence_failed(self, message):
+        log.error("%s failed: %s", self._measurement_label, message)
         if self._closing:
             return
         if self._running_sequence == "rapid":
@@ -7602,6 +7677,7 @@ class StepScanGui(QMainWindow):
             self._show_image_channels(data, parameters, reset_view=self._step_scan_first_image)
         except Exception as error:
             # Not modal: the sequence goes on.
+            log.warning("Showing image %s failed", image.name, exc_info=True)
             self.status_field_4.setText(f"Preview failed: {error}")
         self._step_scan_first_image = False
 
@@ -7613,6 +7689,10 @@ class StepScanGui(QMainWindow):
 
     @Slot(object, float)
     def _step_scan_completed(self, sequence, elapsed_seconds):
+        log.info(
+            "%s complete: %d images in %.1f s",
+            self._measurement_label, sequence.measured, elapsed_seconds,
+        )
         self.status_field_3.setText(f"Done in {format_duration(round(elapsed_seconds))}")
         self.status_field_4.setText(
             f"{self._measurement_label} complete: {sequence.measured} images"
@@ -7620,6 +7700,10 @@ class StepScanGui(QMainWindow):
 
     @Slot(object)
     def _step_scan_stopped(self, sequence):
+        log.info(
+            "%s stopped after %d/%d images",
+            self._measurement_label, sequence.measured, sequence.total,
+        )
         self.status_field_3.setText("")
         self.status_field_4.setText(
             f"{self._measurement_label} stopped after {sequence.measured}/{sequence.total} images"
@@ -7737,10 +7821,16 @@ class StepScanGui(QMainWindow):
             self.image_preview.set_reference_image(data[channel], channel, area)
         except Exception as error:
             # Not modal: the scan goes on.
+            log.warning("Showing drift reference %s failed", step.name, exc_info=True)
             self.status_field_4.setText(f"Drift reference preview failed: {error}")
 
     @Slot(object, float)
     def _rapid_scan_completed(self, sequence, elapsed_seconds):
+        log.info(
+            "%s complete: %d spectra (%d missing) in %.1f s, drift correction %+.4f, %+.4f um",
+            self._measurement_label, sequence.measured_points, self.rapid_missing_spectra,
+            elapsed_seconds, *sequence.correction,
+        )
         self._show_rapid_scan_summary(sequence)
         self.status_field_3.setText(f"Done in {format_duration(round(elapsed_seconds))}")
         missing = self.rapid_missing_spectra
@@ -7759,6 +7849,10 @@ class StepScanGui(QMainWindow):
 
     @Slot(object)
     def _rapid_scan_stopped(self, sequence):
+        log.info(
+            "%s stopped after %d/%d spectra",
+            self._measurement_label, sequence.measured_points, sequence.point_measurements,
+        )
         self.live_scan_window.finish("Stopped")
         self._show_rapid_scan_summary(sequence)
         self.status_field_3.setText("")
@@ -7791,15 +7885,19 @@ class StepScanGui(QMainWindow):
         self._update_overlay_tools_state(self.parameter_panel.active_tab_name())
 
 def main():
+    if not app_logging.is_set_up():
+        app_logging.setup_logging()
     app = QApplication.instance() or QApplication(sys.argv)
     window = StepScanGui()
     window.show()
     startup_splash.close_splash()
     if PYSNOM_PROBLEM is not None:
         message = f"No leveling, normalization, phase rotation or file loading: {PYSNOM_PROBLEM}"
-        print(message, file=sys.stderr)
+        log.warning(message)
         window.status_field_4.setText(message)
-    return app.exec()
+    code = app.exec()
+    log.info("SnowDrift closed (exit code %s)", code)
+    return code
 
 
 if __name__ == "__main__":

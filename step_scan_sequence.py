@@ -11,6 +11,7 @@ worker thread with a scanner, either the microscope (MicroscopeStepScanner)
 or, offline, SimulatedStepScanner.
 """
 
+import logging
 import math
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -18,6 +19,8 @@ from datetime import datetime
 from threading import Event
 
 import numpy as np
+
+log = logging.getLogger(__name__)
 
 # Channel compared between images to measure the drift.
 DRIFT_CHANNEL = "M1A"
@@ -247,6 +250,18 @@ class DriftCorrectedStepScan:
                 drift=drift,
                 error=error,
             )
+            if index == 0:
+                log.info(
+                    "Step scan %d/%d: drift reference %s, mirror %.3f um, centre %.3f, %.3f um",
+                    index, self.total - 1, image.name, mirror_position, image.center_x, image.center_y,
+                )
+            else:
+                log.info(
+                    "Step scan %d/%d: %s, mirror %.3f um, drift %+.4f, %+.4f um "
+                    "(alignment error %s), centre %.3f, %.3f um",
+                    index, self.total - 1, image.name, mirror_position, drift[0], drift[1],
+                    error, image.center_x, image.center_y,
+                )
             if on_started is not None:
                 on_started(image)
             if index > 0:
@@ -335,7 +350,7 @@ class MicroscopeStepScanner:
         try:
             measurement.cancel_scan()
         except Exception:
-            pass
+            log.warning("Cancelling the scan failed; it may still run", exc_info=True)
 
 
 class SimulatedStepScanner:

@@ -20,10 +20,9 @@ worker thread with the microscope (MicroscopeRapidScanner and
 MicroscopeStepScanner) or, offline, SimulatedRapidScanner.
 """
 
+import logging
 import math
 import re
-import sys
-import traceback
 from contextlib import nullcontext
 from dataclasses import dataclass
 from threading import Event, Thread
@@ -33,6 +32,8 @@ import numpy as np
 
 from scan_control import interferometer_range
 from step_scan_sequence import DRIFT_CHANNEL, StepScanStopped, measure_drift
+
+log = logging.getLogger(__name__)
 
 POINT = "point"
 REFERENCE = "reference"
@@ -225,11 +226,16 @@ class DriftCorrectedRapidScan:
             if stop.is_set():
                 raise StepScanStopped()
             if kind == POINT and skip is not None and skip(self.points[point_index]):
+                log.info("Rapid scan: point %s left out", self.points[point_index].name)
                 self.skipped.append((repeat, point_index))
                 self._done_seconds += self._seconds[index]
                 continue
             step = self._step(index, kind, repeat, point_index, references)
             self._current = index
+            log.info(
+                "Rapid scan %d/%d: %s at %.4f, %.4f um (correction %+.4f, %+.4f um)",
+                index + 1, self.total, step.name, step.x, step.y, *step.correction,
+            )
             if on_started is not None:
                 on_started(step)
             if kind == POINT:
@@ -257,6 +263,11 @@ class DriftCorrectedRapidScan:
                     self.errors.append(error)
                     self.correction = (self.correction[0] + drift[0], self.correction[1] + drift[1])
                     step.drift, step.error = drift, error
+                    log.info(
+                        "Rapid scan: %s drift %+.4f, %+.4f um (alignment error %s), "
+                        "correction now %+.4f, %+.4f um",
+                        step.name, drift[0], drift[1], error, *self.correction,
+                    )
                 last_correction = step.correction
                 step.correction = self.correction
                 last_reference = image
@@ -300,8 +311,7 @@ def _fourier_channels(preview, load):
         except Exception as error:
             if not reason:
                 reason = f"{name}: {type(error).__name__}: {error}"
-                print(f"Spectrum channel {name} could not be loaded:", file=sys.stderr)
-                traceback.print_exc()
+                log.warning("Spectrum channel %s could not be loaded", name, exc_info=True)
     if not spectra:
         return {}, reason
     parameters = preview.ScanParameters
@@ -373,7 +383,7 @@ class LiveSpectrumMonitor:
         try:
             self._previous_scan = self._scan_id()
         except Exception:
-            traceback.print_exc()
+            log.warning("The live spectrum is not available", exc_info=True)
             return self
         self._thread = Thread(target=self._run, name="LiveSpectrumMonitor", daemon=True)
         self._thread.start()
@@ -413,7 +423,7 @@ class LiveSpectrumMonitor:
             try:
                 pixels.CollectionRangeChanged -= self._on_pixels_changed
             except Exception:
-                pass
+                log.debug("Could not stop observing the live spectrum", exc_info=True)
         if preview is not None:
             preview.Dispose()
 
@@ -463,8 +473,7 @@ class LiveSpectrumMonitor:
                 self._points = (done, points)
                 self._interferogram(self._read_interferogram(done, points), done + 1, total, False)
         except Exception:
-            print("The live interferogram is not available:", file=sys.stderr)
-            traceback.print_exc()
+            log.warning("The live interferogram is not available", exc_info=True)
             self._interferogram = None
 
     def _follow_interferogram(self):
@@ -511,13 +520,12 @@ class LiveSpectrumMonitor:
             # The last run may have finished since the last look.
             self._follow_interferogram()
         except Exception:
-            print("The live spectrum is not available:", file=sys.stderr)
-            traceback.print_exc()
+            log.warning("The live spectrum is not available", exc_info=True)
         finally:
             try:
                 self._close()
             except Exception:
-                traceback.print_exc()
+                log.warning("Closing the live spectrum failed", exc_info=True)
 
 
 def load_spectra(measurement, context):
@@ -534,7 +542,7 @@ def load_spectra(measurement, context):
             return spectra, ""
         spectra, reason = read_fourier_spectra(context, measurement.uuid)
     except Exception as error:
-        traceback.print_exc()
+        log.warning("The spectra of the scan could not be loaded", exc_info=True)
         return None, f"{type(error).__name__}: {error}"
     if has_optical_channel(spectra):
         return spectra, ""
@@ -646,7 +654,7 @@ class MicroscopeRapidScanner:
         try:
             measurement.cancel_scan()
         except Exception:
-            pass
+            log.warning("Cancelling the spectrum failed; it may still run", exc_info=True)
 
 
 def simulated_interferograms(spectra, rapid):

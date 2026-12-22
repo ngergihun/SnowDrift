@@ -12,6 +12,7 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QLabel
 
+import app_logging
 from step_scan_style import THEMES
 
 LOGO_FILE = Path(__file__).resolve().parent / "snowdrift_logo.svg"
@@ -89,6 +90,8 @@ def close_splash():
 
 def main():
     """Entry point of the autoscan-gui command."""
+    # First, so that errors while the app loads are logged as well.
+    app_logging.setup_logging()
     show_splash()
     import step_scan_app
 

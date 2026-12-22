@@ -1,12 +1,14 @@
 import asyncio
+import logging
 import math
 import os
 import sys
-import traceback
 from threading import Event, Thread
 from time import monotonic, sleep
 
 import numpy as np
+
+log = logging.getLogger(__name__)
 
 
 def _import_nea_tools():
@@ -288,8 +290,8 @@ class LiveImageMonitor:
 
     @staticmethod
     def _give_up():
-        print("The live image is not available:", file=sys.stderr)
-        traceback.print_exc()
+        # Called in an except block: the traceback is that of the error.
+        log.warning("The live image is not available", exc_info=True)
 
     def _scan_id(self):
         """Id of the scan in the live preview, or None."""
@@ -326,7 +328,7 @@ class LiveImageMonitor:
             try:
                 pixels.CollectionRangeChanged -= self._on_pixels_changed
             except Exception:
-                pass
+                log.debug("Could not stop observing the live image", exc_info=True)
 
     @staticmethod
     def _image(pixels):
@@ -526,14 +528,14 @@ class neaSNOM():
         self.scan = scan
         self._nea_tools = nea_tools
         self.connected = True
-        print('\nConnected to SNOM.')
+        log.info("Connected to the microscope")
         return True
 
     def close(self):
         """Disconnect. The tip stays where it is: neaSCAN is not told when
         another program retracts it, and would go on showing contact."""
         if self.connected:
-            print('\nDisconnecting from neaServer!')
+            log.info("Disconnecting from the microscope")
             self._nea_tools.disconnect()
             self.connected = False
             self.context = None
@@ -543,7 +545,7 @@ class neaSNOM():
             self.scan = None
             self._nea_tools = None
         else:
-            print("SNOM was not connected!")
+            log.info("Disconnect: the microscope was not connected")
 
     def scan_whitelight_customclass(self,mirror_pos, **params): # scan whitelight
 
@@ -716,13 +718,17 @@ class CustomWhiteLightScan:
     # OnEvents
     def _on_scan_started(self, sender, args):
         """Will be called when scan is started"""
-        print(f"Started {self.__class__.__name__}")
+        log.info("%s started", self.__class__.__name__)
+        self._progress_logged = -1
         self._is_completed = False
         self._events_called = True
 
     def _on_scan_ended(self, sender, args):
         """Will be called when scan finishes"""
-        print(f"Finished Scan with ID <{args.ScanParameters.Uuid}>")
+        log.info(
+            "%s ended (completed: %s), scan id %s",
+            self.__class__.__name__, args.IsCompleted, args.ScanParameters.Uuid,
+        )
         self._uuid = args.ScanParameters.Uuid
         self._data = None
         self._is_completed = args.IsCompleted
@@ -751,6 +757,7 @@ class CustomWhiteLightScan:
                 self._print_progress()
         scantime = monotonic() - start
         print(f'{self.__class__.__name__} scan finished\t\t', end='\r')
+        log.debug("%s finished after %.1f s", self.__class__.__name__, scantime)
         sleep(0.5)  # making sure, everything is finished properly
         return scantime
 
@@ -769,12 +776,21 @@ class CustomWhiteLightScan:
                 self._print_progress()
         scantime = monotonic() - start
         print(f'{self.__class__.__name__} scan finished\t\t', end='\r')
+        log.debug("%s finished after %.1f s", self.__class__.__name__, scantime)
         await asyncio.sleep(1)  # making sure, everything is finished properly
         return scantime
 
     def _print_progress(self):
         progress = self._microscope.context.Microscope.Py.RouteProgress
         remaining = int((1 - progress) * self.duration)
+        # The console shows every update on one line; the log every 10 %.
+        tenth = int(progress * 10)
+        if tenth > getattr(self, "_progress_logged", -1):
+            self._progress_logged = tenth
+            log.debug(
+                "%s %d %%, %d:%02d left", self.__class__.__name__,
+                int(progress * 100), remaining // 60, remaining % 60,
+            )
         print(f'Scanning: {int(progress * 100)} %, {remaining // 60}:{remaining % 60:02}    ', end='\r')
 
     @property

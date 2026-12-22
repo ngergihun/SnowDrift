@@ -1,4 +1,5 @@
 import io
+import logging
 import os
 import shutil
 import tempfile
@@ -1893,11 +1894,16 @@ class ImageChannelTests(unittest.TestCase):
             with self.subTest(close=close):
                 self.window = StepScanGui()
                 self._connected_window().close = close
-                with patch("step_scan_app.DISCONNECT_ON_CLOSE_SECONDS", 0.2), \
-                        patch("sys.stderr", io.StringIO()) as errors:
-                    self.assertTrue(self.window.close())
-                self.assertIn(reported, errors.getvalue())
-                self.assertNotIn("NameError", errors.getvalue())
+                with patch("step_scan_app.DISCONNECT_ON_CLOSE_SECONDS", 0.2):
+                    if reported:
+                        # The error is logged, with its traceback.
+                        with self.assertLogs("step_scan_app", logging.ERROR) as logs:
+                            self.assertTrue(self.window.close())
+                        self.assertIn(reported, "\n".join(logs.output))
+                        self.assertNotIn("NameError", "\n".join(logs.output))
+                    else:
+                        with self.assertNoLogs("step_scan_app", logging.ERROR):
+                            self.assertTrue(self.window.close())
                 self.assertFalse(self.window.connected)
 
     def test_closing_cancels_a_single_scan_before_disconnecting(self):

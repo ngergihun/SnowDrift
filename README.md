@@ -90,6 +90,19 @@ path_to_dll: r"\\nea-server\updates\Application Files\neaSCAN_2_1_11915_0"
 
 `settings.yaml` stores scan defaults used by the older scanner app workflow.
 
+## Logs
+
+The GUI writes a log to `~/.snowdrift/logs/snowdrift.log`, or to the folder
+named by the `SNOWDRIFT_LOG_DIR` environment variable. Menu → Show log folder
+opens it. The file keeps the last 50 MB, in files of 5 MB.
+
+The log records connecting and disconnecting, every measurement with its
+parameters, every image or spectrum of a sequence with the measured drift and
+correction, how each measurement ended, and every error with its traceback,
+including errors that the GUI only reports in a message box or the status
+bar. The console shows the same records from INFO up; the file also keeps
+DEBUG records, such as the scan progress every 10 %.
+
 ## Common Commands
 
 Compile-check the GUI:
