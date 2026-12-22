@@ -908,8 +908,8 @@ class ImagePreview(QWidget):
             scaled = (np.nan_to_num(array, nan=low) - low) / (high - low)
             index = np.clip(scaled * 255.0, 0, 255).astype(np.intp)
         lut = self._colormap_lut(self.channel_colormaps[self.channel_kind(channel)])
-        # Row 0 at the bottom, as the main image.
-        rgb = np.ascontiguousarray(lut[index[::-1]])
+        # Row 0 at the top, as the main image.
+        rgb = np.ascontiguousarray(lut[index])
         height, width, _ = rgb.shape
         self.reference_image = QImage(rgb.data, width, height, width * 3, QImage.Format_RGB888).copy()
         self.reference_image_channel = channel
@@ -974,14 +974,14 @@ class ImagePreview(QWidget):
         else:
             scaled = (np.nan_to_num(self.image_data, nan=low) - low) / (high - low)
             index = np.clip(scaled * 255.0, 0, 255).astype(np.intp)
-        # Flip vertically for display only: data row 0 is drawn at the bottom
-        # (low y) of the scan area. The data and physical coordinates of the
-        # axes, overlays and points are unchanged.
+        # The y axis points down on screen, so data row 0 (low y) is drawn at
+        # the top of the scan area. Only the display is affected: the data and
+        # physical coordinates of the axes, overlays and points are unchanged.
         # Pixels without a value (not measured yet) are transparent.
         height, width = index.shape
         rgba = np.empty((height, width, 4), dtype=np.uint8)
-        rgba[..., :3] = self._lut[index[::-1]]
-        rgba[..., 3] = np.where(np.isnan(self.image_data[::-1]), 0, 255)
+        rgba[..., :3] = self._lut[index]
+        rgba[..., 3] = np.where(np.isnan(self.image_data), 0, 255)
         self.image = QImage(rgba.data, width, height, width * 4, QImage.Format_RGBA8888).copy()
         self.color_range_changed.emit(low, high)
         self.update()
@@ -1048,18 +1048,20 @@ class ImagePreview(QWidget):
         self._clamp_view()
         self.update()
 
+    # Display convention: x grows to the right and y grows downwards (y_min at
+    # the top of the canvas). Every screen position goes through these two.
     def _screen_to_phys(self, point):
         canvas = self._canvas_rect()
         x_min, x_max, y_min, y_max = self._physical_bounds()
         x = x_min + (point.x() - canvas.left()) / canvas.width() * (x_max - x_min)
-        y = y_min + (canvas.bottom() - point.y()) / canvas.height() * (y_max - y_min)
+        y = y_min + (point.y() - canvas.top()) / canvas.height() * (y_max - y_min)
         return QPointF(x, y)
 
     def _phys_to_screen(self, point):
         canvas = self._canvas_rect()
         x_min, x_max, y_min, y_max = self._physical_bounds()
         x = canvas.left() + (point.x() - x_min) / (x_max - x_min) * canvas.width()
-        y = canvas.bottom() - (point.y() - y_min) / (y_max - y_min) * canvas.height()
+        y = canvas.top() + (point.y() - y_min) / (y_max - y_min) * canvas.height()
         return QPointF(x, y)
 
     def _point_distance(self, a, b):
@@ -1896,7 +1898,7 @@ class ImagePreview(QWidget):
             painter.drawLine(QPointF(x, canvas.bottom()), QPointF(x, canvas.bottom() + 5))
             painter.drawText(QRectF(x - 32, canvas.bottom() + 8, 64, 18), Qt.AlignCenter, f"{value:.2f}")
 
-            y = canvas.bottom() - canvas.height() * t
+            y = canvas.top() + canvas.height() * t
             y_value = y_min + (y_max - y_min) * t
             painter.drawLine(QPointF(canvas.left() - 5, y), QPointF(canvas.left(), y))
             painter.drawText(QRectF(4, y - 9, canvas.left() - 12, 18), Qt.AlignRight | Qt.AlignVCenter, f"{y_value:.2f}")
@@ -2056,15 +2058,15 @@ class ImagePreview(QWidget):
             geometry = self.image_parameters or self.parameters
             x_half = geometry.scan_area_x / 2.0
             y_half = geometry.scan_area_y / 2.0
-            top_left = self._phys_to_screen(QPointF(
+            low = self._phys_to_screen(QPointF(
                 geometry.scanner_position_x - x_half,
-                geometry.scanner_position_y + y_half,
-            ))
-            bottom_right = self._phys_to_screen(QPointF(
-                geometry.scanner_position_x + x_half,
                 geometry.scanner_position_y - y_half,
             ))
-            painter.drawImage(QRectF(top_left, bottom_right), self.image)
+            high = self._phys_to_screen(QPointF(
+                geometry.scanner_position_x + x_half,
+                geometry.scanner_position_y + y_half,
+            ))
+            painter.drawImage(QRectF(low, high).normalized(), self.image)
         reference_rect = self.reference_image_rect()
         if reference_rect is not None:
             painter.drawImage(reference_rect, self.reference_image)
@@ -2144,7 +2146,7 @@ class ImagePreview(QWidget):
             self.pan_last = event.position()
             self.view_center = QPointF(
                 self.view_center.x() - delta.x() * scale,
-                self.view_center.y() + delta.y() * scale,
+                self.view_center.y() - delta.y() * scale,
             )
             self._clamp_view()
             self.update()

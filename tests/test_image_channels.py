@@ -233,7 +233,8 @@ class ImageChannelTests(unittest.TestCase):
         self.assertEqual(pixel(updated, center), pixel(outside, center))
         self.assertEqual(preview.tip_position, target)
         self.assertGreater(target.x(), 50)
-        self.assertGreater(target.y(), 50)
+        # Up on screen is lower y: the y axis points down.
+        self.assertLess(target.y(), 50)
         self.assertEqual(preview.overlays, [])
         self.assertEqual(self.window.overview_map_parameters.scanner_position_x, 50)
 
@@ -1092,15 +1093,24 @@ class ImageChannelTests(unittest.TestCase):
         self.assertTrue(self.window.parameter_panel.scan_start_button.isEnabled())
         self.assertEqual(self.window._image_channels, {})
 
-    def test_image_is_flipped_vertically_for_display_only(self):
+    def test_y_axis_points_down_on_screen_only(self):
         preview = self.window.image_preview
         data = np.array([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]])
         preview.set_image_data(data, "Z")
-        # Row 0 (lowest value) is drawn at the bottom, the last row at the top.
+        # Row 0 (lowest value, low y) is drawn at the top, the last row at the bottom.
         top = preview.image.pixelColor(0, 0).lightness()
         bottom = preview.image.pixelColor(0, preview.image.height() - 1).lightness()
-        self.assertGreater(top, bottom)
+        self.assertLess(top, bottom)
         np.testing.assert_array_equal(preview.image_data, data)
+        # Physical y grows downwards on screen; the mapping round-trips.
+        canvas = preview._canvas_rect()
+        top_phys = preview._screen_to_phys(QPointF(canvas.center().x(), canvas.top()))
+        bottom_phys = preview._screen_to_phys(QPointF(canvas.center().x(), canvas.bottom()))
+        self.assertLess(top_phys.y(), bottom_phys.y())
+        point = QPointF(12.5, 34.0)
+        back = preview._screen_to_phys(preview._phys_to_screen(point))
+        self.assertAlmostEqual(back.x(), point.x())
+        self.assertAlmostEqual(back.y(), point.y())
 
     def test_selector_switches_images_and_replaces_old_channels(self):
         data = {"M1A": np.zeros((2, 3)), "Z": np.ones((4, 5))}
@@ -1758,10 +1768,10 @@ class ImageChannelTests(unittest.TestCase):
     def test_unmeasured_pixels_are_transparent(self):
         preview = self.window.image_preview
         preview.set_image_data(self._partial(2)["Z"], "Z")
-        # Row 0 is at the bottom.
-        self.assertEqual(preview.image.pixelColor(3, 5).alpha(), 255)
-        self.assertEqual(preview.image.pixelColor(3, 4).alpha(), 255)
-        self.assertEqual(preview.image.pixelColor(3, 3).alpha(), 0)
+        # Row 0 is at the top.
+        self.assertEqual(preview.image.pixelColor(3, 0).alpha(), 255)
+        self.assertEqual(preview.image.pixelColor(3, 1).alpha(), 255)
+        self.assertEqual(preview.image.pixelColor(3, 2).alpha(), 0)
 
     def test_the_image_is_shown_while_it_is_measured(self):
         window, preview = self.window, self.window.image_preview

@@ -1042,11 +1042,12 @@ class OverlayToolbarTests(unittest.TestCase):
         canvas = preview._canvas_rect()
 
         def draw(x1, x2):
+            # y grows downwards on screen: the lower part of the canvas is y > 0.
             start = (canvas.topLeft() + type(canvas.topLeft())(
-                canvas.width() * x1, canvas.height() * 0.2
+                canvas.width() * x1, canvas.height() * 0.6
             )).toPoint()
             end = (canvas.topLeft() + type(canvas.topLeft())(
-                canvas.width() * x2, canvas.height() * 0.4
+                canvas.width() * x2, canvas.height() * 0.8
             )).toPoint()
             QTest.mousePress(preview, Qt.LeftButton, pos=start)
             QTest.mouseMove(preview, end)
