@@ -884,24 +884,33 @@ class RapidScanGuiTests(unittest.TestCase):
         window.parameter_panel.rapid_drift_enabled.setChecked(False)
         window.parameter_panel.rapid_averaging.setValue(4)
         window.simulated_rapid_point_ms = 400
-        shown, original = [], window._rapid_step_partial
+        shown, texts = [], []
+        plot, set_text = StepScanGui._plot_partial_spectrum, window.status_field_2.setText
 
-        def record(step, spectra, done, total):
-            original(step, spectra, done, total)
+        # Recorded inside the real slot: a patched _rapid_step_partial is no
+        # Qt slot, so it would run, and draw, in the worker thread.
+        def record_plot(gui, name, spectra, done, total):
+            plot(gui, name, spectra, done, total)
             shown.append((
-                step.point.name, done, total, window._spectrum_curves[0][0],
-                window.status_field_2.text(), window.image_preview.point_spectra()[0],
+                name, done, total, gui._spectrum_curves[0][0],
+                gui.image_preview.point_spectra()[0], threading.current_thread(),
             ))
 
-        with patch.object(StepScanGui, "_rapid_step_partial", lambda _self, *args: record(*args)):
+        def record_text(text):
+            set_text(text)
+            texts.append(text)
+
+        with patch.object(StepScanGui, "_plot_partial_spectrum", record_plot), \
+             patch.object(window.status_field_2, "setText", record_text):
             self._run()
+        self.assertEqual({entry[5] for entry in shown}, {threading.main_thread()})
         first = [entry for entry in shown if entry[0] == shown[0][0]]
         self.assertEqual([entry[1:3] for entry in first], [(1, 4), (2, 4), (3, 4)])
         name = first[0][0]
         self.assertEqual(first[1][3], f"{name} (2/4 runs)")
-        self.assertEqual(first[1][4], f"Measuring: {name} \u00b7 run 2/4 done")
+        self.assertIn(f"Measuring: {name} \u00b7 run 2/4 done", texts)
         # The point gets the finished spectrum only.
-        self.assertIsNone(first[2][5])
+        self.assertIsNone(first[2][4])
         self.assertEqual(window.image_preview.point_statuses(), [POINT_MEASURED] * 4)
         self.assertNotIn("runs", window._spectrum_curves[0][0])
 
