@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from scan_control import (
-    CustomWhiteLightScan, LiveImageMonitor, ScanProgressMonitor, TipPositionMonitor, TipStateMonitor, interferometer_range, partial_image, neaSNOM,
+    CustomWhiteLightScan, LiveImageMonitor, ScanProgressMonitor, TipPositionMonitor, TipStateMonitor, interferometer_range, move_tip, partial_image, neaSNOM,
     read_tip_state,
 )
 from step_scan_app import InstrumentConnectionWorker, InstrumentDisconnectWorker
@@ -695,6 +695,20 @@ class LiveImageMonitorTests(unittest.TestCase):
         np.testing.assert_array_equal(np.isnan(image[1]), [False, False, True, True])
         self.assertTrue(np.isnan(image[2]).all())
         np.testing.assert_array_equal(partial_image(data, 1.0)["Z"], data["Z"])
+
+
+class MoveTipTests(unittest.TestCase):
+    def test_move_uses_the_sdk_at_its_default_speed(self):
+        module = SimpleNamespace(MoveTipPosition=Mock())
+        with patch.dict(sys.modules, {
+            "nea_tools": SimpleNamespace(), "nea_tools.logic": SimpleNamespace(),
+            "nea_tools.logic.move_tip_position": module,
+        }):
+            move_tip(48, 51.5)
+            module.MoveTipPosition.assert_called_once_with(48.0, 51.5, 0.001)
+            with self.assertRaises(ValueError):
+                move_tip(float("nan"), 50)
+            module.MoveTipPosition.assert_called_once()
 
 
 class TipPositionTests(unittest.TestCase):

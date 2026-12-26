@@ -80,6 +80,7 @@ from scan_control import (
     LiveImageMonitor,
     ScanProgressMonitor,
     TipPositionMonitor,
+    move_tip,
     TipStateMonitor,
     interferometer_range,
     neaSNOM,
@@ -737,6 +738,10 @@ MIN_VIEW_SIZE_UM = 0.05
 MAX_VIEW_SIZE_UM = 100.0
 # Qt's largest widget size (QWIDGETSIZE_MAX): no maximum.
 QWIDGETSIZE_MAX = 16777215
+# Radius (px) of the tip marker's ring at scale 1.
+TIP_MARKER_RADIUS = 28
+# The tip can be dragged within this range (um) of the scanner, x and y.
+TIP_RANGE_UM = (0.0, 100.0)
 
 
 if pg is not None:
@@ -762,6 +767,8 @@ class ImagePreview(QWidget):
     point_statuses_changed = Signal(list)
     color_range_changed = Signal(float, float)
     colormap_applied = Signal(str)
+    # The tip marker was dragged to (x, y) in um and released.
+    tip_move_requested = Signal(float, float)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -787,6 +794,14 @@ class ImagePreview(QWidget):
         # Where on the screen the tip marker was last drawn; None if outside.
         self._drawn_tip = None
         self.tip_marker_scale = 1.0
+        # Whether the tip marker may be dragged now.
+        self.tip_drag_allowed = lambda: True
+        # While dragging the tip marker: where it is dragged to (um), and the
+        # mouse position (px) and its distance to the tip (um) at the press.
+        self.tip_target = None
+        self._tip_press = None
+        self._tip_grab_offset = None
+        self._tip_hovered = False
         self.active_tool = None
         self.sticky_tool = False
         self.overlay_editing_enabled = False
@@ -861,6 +876,70 @@ class ImagePreview(QWidget):
             moved = math.hypot(position.x() - drawn.x(), position.y() - drawn.y()) >= 0.5
         if moved:
             self.update()
+
+    def _tip_hit(self, screen_point):
+        """Whether pressing at `screen_point` grabs the tip marker. Drawing
+        tools, points and the handles of overlays come first; the inside of
+        an overlay does not, as the tip often is within a scan area."""
+        if self.active_tool is not None or not self.tip_drag_allowed():
+            return False
+        canvas = self._canvas_rect()
+        position = self._phys_to_screen(self.tip_position)
+        if not canvas.contains(screen_point) or not canvas.contains(position):
+            return False
+        if self._point_distance(screen_point, position) > TIP_MARKER_RADIUS * self.tip_marker_scale:
+            return False
+        if not (self.overlay_editing_enabled or self.reference_editing_enabled):
+            return True
+        if self.selected_overlay is not None and self._selected_delete_rect().contains(screen_point):
+            return False
+        _, mode = self._hit_test(screen_point, reference_only=not self.overlay_editing_enabled)
+        return mode in (None, "move")
+
+    def _start_tip_drag(self, position):
+        phys = self._screen_to_phys(position)
+        self._tip_press = QPointF(position)
+        self._tip_grab_offset = phys - self.tip_position
+        self.tip_target = QPointF(self.tip_position)
+        self.setCursor(Qt.ClosedHandCursor)
+        self.update()
+
+    def _drag_tip(self, position):
+        low, high = TIP_RANGE_UM
+        target = self._screen_to_phys(position) - self._tip_grab_offset
+        self.tip_target = QPointF(
+            min(max(target.x(), low), high), min(max(target.y(), low), high)
+        )
+        self.mouse_position_changed.emit(
+            f"Tip to x: {self.tip_target.x():.2f} um, y: {self.tip_target.y():.2f} um"
+        )
+        self.update()
+
+    def cancel_tip_drag(self):
+        self.tip_target = self._tip_press = self._tip_grab_offset = None
+        self._tip_hovered = False
+        self.unsetCursor()
+        self.update()
+
+    def _finish_tip_drag(self, position):
+        """Request the move, unless the marker was only clicked, released
+        outside the image or may no longer be moved."""
+        self._drag_tip(position)
+        target = self.tip_target
+        dragged = self._point_distance(position, self._tip_press) > 4
+        self.cancel_tip_drag()
+        if dragged and self._canvas_rect().contains(position) and self.tip_drag_allowed():
+            self.tip_move_requested.emit(target.x(), target.y())
+
+    def _update_tip_hover(self, position):
+        """An open hand over the tip marker shows that it can be dragged."""
+        hovered = self._tip_hit(position)
+        if hovered != self._tip_hovered:
+            self._tip_hovered = hovered
+            if hovered:
+                self.setCursor(Qt.OpenHandCursor)
+            else:
+                self.unsetCursor()
 
     def set_tip_marker_scale(self, scale):
         if not math.isfinite(scale) or scale <= 0:
@@ -2036,7 +2115,16 @@ class ImagePreview(QWidget):
         if not canvas.contains(position):
             return
         self._drawn_tip = position
+        if self.tip_target is None:
+            self._draw_tip_marker(painter, canvas, position)
+        else:
+            # The tip itself stays, faded, until the marker is released.
+            self._draw_tip_marker(painter, canvas, position, opacity=0.35)
+            self._draw_tip_marker(painter, canvas, self._phys_to_screen(self.tip_target))
+
+    def _draw_tip_marker(self, painter, canvas, position, opacity=1.0):
         painter.save()
+        painter.setOpacity(opacity)
         painter.setClipRect(canvas)
         painter.translate(position)
         painter.scale(self.tip_marker_scale, self.tip_marker_scale)
@@ -2053,7 +2141,7 @@ class ImagePreview(QWidget):
                     (x * 8, y * 8, x * 8, y * 4),
                 ])
         painter.setPen(QPen(QColor("#ff0000"), 3))
-        painter.drawEllipse(QPointF(0, 0), 28, 28)
+        painter.drawEllipse(QPointF(0, 0), TIP_MARKER_RADIUS, TIP_MARKER_RADIUS)
         painter.setPen(QPen(QColor("#ff0000"), 1.5))
         for x1, y1, x2, y2 in segments:
             painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
@@ -2168,6 +2256,11 @@ class ImagePreview(QWidget):
             self._clamp_view()
             self.update()
             return
+        if self.tip_target is not None:
+            self._drag_tip(event.position())
+            return
+        if self.drawing_overlay is None and self.drag_mode is None:
+            self._update_tip_hover(event.position())
         if canvas.contains(event.position()):
             phys = self._screen_to_phys(event.position())
             self.mouse_position_changed.emit(f"x: {phys.x():.2f} um, y: {phys.y():.2f} um")
@@ -2210,6 +2303,10 @@ class ImagePreview(QWidget):
         self.setCursor(Qt.ClosedHandCursor)
 
     def mousePressEvent(self, event):
+        if self.tip_target is not None:
+            # Another button while dragging the tip: do not move it.
+            self.cancel_tip_drag()
+            return
         if event.button() == Qt.RightButton:
             self.reset_view()
             return
@@ -2217,6 +2314,9 @@ class ImagePreview(QWidget):
             self._start_pan(event.position())
             return
         if event.button() != Qt.LeftButton:
+            return
+        if self._tip_hit(event.position()):
+            self._start_tip_drag(event.position())
             return
         reference_only = not self.overlay_editing_enabled and self.reference_editing_enabled
         if not self.overlay_editing_enabled and not reference_only:
@@ -2277,6 +2377,9 @@ class ImagePreview(QWidget):
             self.unsetCursor()
             return
         if event.button() != Qt.LeftButton:
+            return
+        if self.tip_target is not None:
+            self._finish_tip_drag(event.position())
             return
 
         if self.drawing_overlay is not None:
@@ -6156,6 +6259,8 @@ class StepScanGui(QMainWindow):
         self.tip_state = None
         self.tip_state_changed.connect(self._show_tip_state)
         self.tip_position_changed.connect(self.image_preview.set_tip_position)
+        self.image_preview.tip_drag_allowed = self._tip_can_be_moved
+        self.image_preview.tip_move_requested.connect(self._move_tip)
         self._show_tip_state(None)
 
     def _build_action_bar(self):
@@ -6789,6 +6894,32 @@ class StepScanGui(QMainWindow):
             QMessageBox.warning(self, "Reference", "Reference scan area must be greater than zero.")
             return
         self._start_measurement(replace(reference), reference=True)
+
+    def _tip_can_be_moved(self):
+        """Not while measuring, connecting or disconnecting."""
+        return not (
+            self.measurement_running() or self._closing
+            or self._connection_thread is not None or self._disconnect_thread is not None
+        )
+
+    @Slot(float, float)
+    def _move_tip(self, x, y):
+        """Move the tip to where its marker was dragged. Offline, only the
+        marker moves; else it follows the real tip on its way."""
+        target = f"x {x:.3f}, y {y:.3f} \u00b5m"
+        if not self.connected:
+            self.image_preview.set_tip_position(x, y)
+            self.status_field_4.setText(f"Tip at {target} (simulated)")
+            return
+        log.info("Moving the tip to %s", target)
+        try:
+            move_tip(x, y)
+        except Exception as error:
+            log.exception("Moving the tip failed")
+            self.status_field_4.setText("Tip not moved")
+            QMessageBox.critical(self, "Move tip", f"The tip was not moved to {target}.\n\n{error}")
+            return
+        self.status_field_4.setText(f"Moving tip to {target}")
 
     def _tip_in_contact(self, label):
         """Whether the tip is in contact with the sample, so that the

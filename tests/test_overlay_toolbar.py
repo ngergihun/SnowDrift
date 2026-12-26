@@ -678,6 +678,8 @@ class OverlayToolbarTests(unittest.TestCase):
         reference_before = replace(panel._reference_settings)
         panel.drift_reference_area.click()
         preview = self.window.image_preview
+        # Pressing on the tip marker would drag the tip.
+        preview.set_tip_position(10.0, 10.0)
         original = panel.current_parameters()
         results = []
         preview.scan_region_selected.connect(results.append)
@@ -933,6 +935,8 @@ class OverlayToolbarTests(unittest.TestCase):
 
         panel = self.window.parameter_panel
         preview = self.window.image_preview
+        # Pressing on the tip marker would drag the tip.
+        preview.set_tip_position(10.0, 10.0)
         self.window.show()
         self.app.processEvents()
         x_min, x_max, y_min, y_max = preview._physical_bounds()

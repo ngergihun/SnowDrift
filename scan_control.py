@@ -162,6 +162,26 @@ def read_tip_position(context):
     return float(position.X), float(position.Y)
 
 
+# Lateral tip speed in um per ms, the default of the SDK: 1 um/s.
+TIP_MOVE_SPEED = 0.001
+
+
+def move_tip(x, y, speed=TIP_MOVE_SPEED):
+    """Start moving the tip to (x, y) in um, in the coordinates of the scans,
+    and return while it moves (TipPositionMonitor follows it).
+
+    The instrument decides whether it can move now: the SDK raises an
+    IncorrectStateError if not, e.g. during a scan.
+    """
+    x, y = float(x), float(y)
+    if not (math.isfinite(x) and math.isfinite(y)):
+        raise ValueError("Tip position coordinates must be finite.")
+    # Only importable once connected.
+    from nea_tools.logic.move_tip_position import MoveTipPosition
+
+    MoveTipPosition(x, y, speed)
+
+
 class _TipMonitor:
     """Reads a value in a background thread every `interval` s while connected.
 

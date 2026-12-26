@@ -1852,6 +1852,104 @@ class ImageChannelTests(unittest.TestCase):
         # The last known position stays.
         self.assertEqual(preview.tip_position, QPointF(50.25, 49.75))
 
+    def _drag_tip(self, dx=60, dy=40, release=True):
+        """Drag the tip marker by (dx, dy) px; returns the target in um."""
+        preview = self.window.image_preview
+        start = preview._phys_to_screen(preview.tip_position).toPoint()
+        end = start + QPoint(dx, dy)
+        offset = preview._screen_to_phys(QPointF(start)) - preview.tip_position
+        QTest.mousePress(preview, Qt.LeftButton, pos=start)
+        QTest.mouseMove(preview, end)
+        if release:
+            QTest.mouseRelease(preview, Qt.LeftButton, pos=end)
+        return preview._screen_to_phys(QPointF(end)) - offset
+
+    def test_dragging_the_tip_marker_moves_the_tip_on_release(self):
+        window, preview = self.window, self.window.image_preview
+        window.show()
+        self._connected_window()
+        view = QPointF(preview.view_center)
+        with patch("step_scan_app.move_tip") as move:
+            self._drag_tip(release=False)
+            move.assert_not_called()
+            self.assertIsNotNone(preview.tip_target)
+            preview.grab()
+            # The tip is still where it was.
+            self.assertEqual(preview.tip_position, QPointF(50, 50))
+            preview.cancel_tip_drag()
+            target = self._drag_tip()
+        move.assert_called_once()
+        self.assertAlmostEqual(move.call_args.args[0], target.x())
+        self.assertAlmostEqual(move.call_args.args[1], target.y())
+        self.assertGreater(target.x(), 50)
+        self.assertGreater(target.y(), 50)
+        self.assertIsNone(preview.tip_target)
+        # The marker follows the real tip, and the view was not panned.
+        self.assertEqual(preview.tip_position, QPointF(50, 50))
+        self.assertEqual(preview.view_center, view)
+        self.assertTrue(window.status_field_4.text().startswith("Moving tip to"))
+
+    def test_tip_drags_that_do_not_move_the_tip(self):
+        window, preview = self.window, self.window.image_preview
+        window.show()
+        self._connected_window()
+        with patch("step_scan_app.move_tip") as move:
+            # A click, a release outside the image, another button.
+            self._drag_tip(0, 0)
+            self._drag_tip(-5000, 0)
+            self._drag_tip(release=False)
+            QTest.mousePress(preview, Qt.RightButton, pos=QPoint(100, 100))
+            QTest.mouseRelease(preview, Qt.LeftButton, pos=QPoint(100, 100))
+            # While measuring, dragging pans as before.
+            window._simulation_busy = True
+            view = QPointF(preview.view_center)
+            self._drag_tip()
+            window._simulation_busy = False
+            self.assertNotEqual(preview.view_center, view)
+            move.assert_not_called()
+        self.assertIsNone(preview.tip_target)
+
+    def test_a_refused_tip_move_is_reported(self):
+        self.window.show()
+        self._connected_window()
+        with patch("step_scan_app.move_tip", side_effect=RuntimeError("busy")), \
+             patch("step_scan_app.QMessageBox.critical") as critical:
+            self._drag_tip()
+        self.assertIn("busy", critical.call_args.args[2])
+        self.assertEqual(self.window.status_field_4.text(), "Tip not moved")
+
+    def test_offline_dragging_moves_only_the_marker(self):
+        window, preview = self.window, self.window.image_preview
+        window.show()
+        with patch("step_scan_app.move_tip") as move:
+            target = self._drag_tip()
+        move.assert_not_called()
+        self.assertAlmostEqual(preview.tip_position.x(), target.x())
+        self.assertAlmostEqual(preview.tip_position.y(), target.y())
+
+    def test_the_tip_target_stays_in_the_scanner_range(self):
+        preview = self.window.image_preview
+        self.window.show()
+        preview.set_tip_position(99.9, 0.1)
+        preview._start_tip_drag(preview._phys_to_screen(preview.tip_position))
+        preview._drag_tip(preview._phys_to_screen(QPointF(130.0, -20.0)))
+        self.assertEqual(preview.tip_target, QPointF(100.0, 0.0))
+
+    def test_points_and_tools_come_before_the_tip_marker(self):
+        preview = self.window.image_preview
+        self.window.show()
+        preview.set_overlay_editing_enabled(True)
+        center = preview._phys_to_screen(preview.tip_position)
+        self.assertTrue(preview._tip_hit(center))
+        # Inside an area the tip can be grabbed, on a point it cannot.
+        preview.overlays.append({"type": "rectangle", "points": [QPointF(49, 49), QPointF(51, 51)]})
+        self.assertTrue(preview._tip_hit(center))
+        preview.overlays.append({"type": "point", "points": [QPointF(50, 50)]})
+        self.assertFalse(preview._tip_hit(center))
+        preview.overlays.clear()
+        preview.active_tool = "line"
+        self.assertFalse(preview._tip_hit(center))
+
     def test_the_tip_marker_is_repainted_for_visible_moves_only(self):
         preview = self.window.image_preview
         self.window.show()
