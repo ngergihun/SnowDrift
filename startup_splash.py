@@ -8,42 +8,41 @@ PySide6 and the theme palette only.
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen, QPixmap
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QLabel
 
 import app_logging
 from step_scan_style import THEMES
 
-LOGO_FILE = Path(__file__).resolve().parent / "snowdrift_logo.svg"
+LOGO_FILE = Path(__file__).resolve().parent / "snow_drift_logo-new.png"
+# The drawn part of the image; the rest is a transparent margin.
+LOGO_CROP = QRect(0, 281, 2624, 876)
 SPLASH_WIDTH = 560
-SPLASH_HEIGHT = 230
-LOGO_WIDTH = 460
+SPLASH_HEIGHT = 250
+LOGO_WIDTH = 546
 
 _splash = None
 
 
 def _splash_pixmap(colors):
     """The logo on a card in the theme colors, or None if it cannot be drawn."""
-    try:
-        from PySide6.QtSvg import QSvgRenderer
-    except ImportError:
-        return None
-    renderer = QSvgRenderer(str(LOGO_FILE))
-    if not renderer.isValid():
+    logo = QImage(str(LOGO_FILE))
+    if logo.isNull():
         return None
     ratio = QGuiApplication.primaryScreen().devicePixelRatio()
     pixmap = QPixmap(round(SPLASH_WIDTH * ratio), round(SPLASH_HEIGHT * ratio))
     pixmap.setDevicePixelRatio(ratio)
     pixmap.fill(QColor(colors["background"]))
-    size = renderer.viewBoxF().size()
-    logo_height = LOGO_WIDTH * size.height() / size.width()
+    logo = logo.copy(LOGO_CROP).scaledToWidth(
+        round(LOGO_WIDTH * ratio), Qt.SmoothTransformation
+    )
+    logo.setDevicePixelRatio(ratio)
+    logo_height = logo.height() / ratio
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.Antialiasing)
-    renderer.render(painter, QRectF(
-        (SPLASH_WIDTH - LOGO_WIDTH) / 2, (SPLASH_HEIGHT - 30 - logo_height) / 2,
-        LOGO_WIDTH, logo_height,
-    ))
+    # Flush left: the laser beam enters from the edge of the card.
+    painter.drawImage(QPointF(0, (SPLASH_HEIGHT - 30 - logo_height) / 2), logo)
     painter.setPen(QColor(colors["muted"]))
     painter.drawText(
         QRectF(0, SPLASH_HEIGHT - 44, SPLASH_WIDTH, 24), Qt.AlignCenter, "Loading\u2026"
