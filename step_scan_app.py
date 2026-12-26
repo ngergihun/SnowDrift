@@ -3681,8 +3681,11 @@ class ParameterPanel(QWidget):
         self._lock_syncing = False
         self._lock_buttons = []
         self._theme_colors = THEMES["Dark"]
-        self.overview_map_parameters = WhiteLightScanParameters()
-        self._reference_settings = WhiteLightScanParameters()
+        self.overview_map_parameters = WhiteLightScanParameters(
+            scan_area_x=5.0, scan_area_y=5.0, pixel_area_x=100, pixel_area_y=100,
+            integration_time=3.3,
+        )
+        self._reference_settings = WhiteLightScanParameters(integration_time=3.3)
         self._reference_area_parameters = None
         self.step_scan_parameters = StepScanParameters()
         self._build_ui()
@@ -3919,7 +3922,8 @@ class ParameterPanel(QWidget):
         self.info_bandwidth = value("1 / (2 \u00d7 step) / 2")
         self.info_image = value("Image settings of the sequence: those of the drift reference area")
         self.info_duration = value(
-            "Pixels \u00d7 integration time of every image, plus the purge delay. "
+            "2 \u00d7 pixels \u00d7 integration time of every image (back and forth scan), "
+            "plus the purge delay. "
             "Scanner overhead is not included."
         )
         self.info_message = QLabel()
@@ -4057,12 +4061,11 @@ class ParameterPanel(QWidget):
 
         self.rapid_averaging = self._int_spin(1, 1000000)
         self.rapid_averaging.setFixedWidth(int(INPUT_WIDTH * 0.8))
-        self.rapid_averaging.setValue(45)
+        self.rapid_averaging.setValue(16)
 
-        self.rapid_integration_time = self._float_spin(0.1, 100000.0, decimals=1)
-        self.rapid_integration_time.setFixedWidth(int(INPUT_WIDTH * 0.8))
-        self.rapid_integration_time.setSingleStep(0.1)
-        self.rapid_integration_time.setValue(20.1)
+        self.rapid_integration_time = self._integration_time_combo()
+        self.rapid_integration_time.removeItem(0)  # 0 ms measures nothing
+        self.rapid_integration_time.setCurrentText("20.1")
 
         form.addRow(
             "Interferometer Center",
@@ -4097,10 +4100,9 @@ class ParameterPanel(QWidget):
             "Estimated time of all measurement points: their number \u00d7 the time per point"
         )
         form.addRow("", self._info_block(self.rapid_point_time_label, self.rapid_total_time_label))
-        for control in (
-            self.rapid_pixels_spectral_bandwidth, self.rapid_averaging, self.rapid_integration_time,
-        ):
+        for control in (self.rapid_pixels_spectral_bandwidth, self.rapid_averaging):
             control.valueChanged.connect(self._update_rapid_time)
+        self.rapid_integration_time.currentTextChanged.connect(self._update_rapid_time)
         self._update_rapid_time()
 
         return group
@@ -4109,7 +4111,7 @@ class ParameterPanel(QWidget):
         """Estimated time of one rapid-scan spectrum and of all points."""
         per_point = rapid_point_seconds(
             self.rapid_pixels_spectral_bandwidth.value(), self.rapid_averaging.value(),
-            self.rapid_integration_time.value(),
+            _combo_milliseconds(self.rapid_integration_time),
         )
         self.rapid_point_time_label.setText(f"Time per point \u2248 {format_hms(per_point)}")
         count = len(getattr(self, "_rapid_points", ()))
@@ -4484,7 +4486,7 @@ class ParameterPanel(QWidget):
                 spectral_resolution=self.rapid_spectral_resolution.value(),
                 pixels_spectral_bandwidth=self.rapid_pixels_spectral_bandwidth.value(),
                 averaging=self.rapid_averaging.value(),
-                integration_time=self.rapid_integration_time.value(),
+                integration_time=_combo_milliseconds(self.rapid_integration_time),
                 name=name,
             )
             for x, y, name in self._rapid_points
@@ -4889,10 +4891,11 @@ class ParameterPanel(QWidget):
         return label
 
     def _scan_time_label(self, pixels_x, pixels_y, integration_time):
-        """A label with the estimated time of one scan: pixels x integration
-        time per pixel, following the three controls."""
+        """A label with the estimated time of one back and forth scan: 2 x
+        pixels x integration time per pixel, following the three controls."""
         label = self._info_label(
-            "Estimated time of the scan: pixel area \u00d7 integration time per pixel.\n"
+            "Estimated time of the back and forth scan: 2 \u00d7 pixel area \u00d7 "
+            "integration time per pixel.\n"
             "Scanner overhead (line turnarounds, moving to the start) is not included."
         )
 
@@ -5090,7 +5093,7 @@ class ParameterPanel(QWidget):
             interferometer_distance=self.rapid_interferometer_distance.value(),
             spectral_pixels=self.rapid_pixels_spectral_bandwidth.value(),
             averaging=self.rapid_averaging.value(),
-            integration_time=self.rapid_integration_time.value(),
+            integration_time=_combo_milliseconds(self.rapid_integration_time),
         )
 
     def current_parameters(self):

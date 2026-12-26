@@ -129,9 +129,10 @@ def spectral_bandwidth(step):
 
 def estimated_duration(images, pixels_x, pixels_y, integration_time_ms, purge_minutes=0.0):
     """Estimated time (s) of a sequence of `images` images: their pixels
-    times the integration time per pixel, plus the purge delay. Scanner
-    overhead (line turnarounds, moves between images) is not included."""
-    per_image = pixels_x * pixels_y * integration_time_ms / 1000.0
+    times the integration time per pixel, twice as every line is scanned
+    back and forth, plus the purge delay. Scanner overhead (line
+    turnarounds, moves between images) is not included."""
+    per_image = 2 * pixels_x * pixels_y * integration_time_ms / 1000.0
     return images * per_image + purge_minutes * 60.0
 
 

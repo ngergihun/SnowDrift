@@ -392,17 +392,45 @@ class PixelSizeTests(unittest.TestCase):
                 pixels_x.setValue(100)
                 pixels_y.setValue(50)
                 combo.setCurrentText("9.8")
-                # 100 x 50 px x 9.8 ms = 49 s.
-                self.assertEqual(label.text(), "Scan time \u2248 0:00:49")
+                # 2 (back and forth) x 100 x 50 px x 9.8 ms = 98 s.
+                self.assertEqual(label.text(), "Scan time \u2248 0:01:38")
                 pixels_y.setValue(1000)
-                self.assertEqual(label.text(), "Scan time \u2248 0:16:20")
+                self.assertEqual(label.text(), "Scan time \u2248 0:32:40")
                 combo.setCurrentText("20.1")
-                self.assertEqual(label.text(), "Scan time \u2248 0:33:30")
+                self.assertEqual(label.text(), "Scan time \u2248 1:07:00")
                 pixels_x.setValue(0)
                 self.assertEqual(label.text(), "Scan time \u2248 0:00:00")
         # Overview and reference times are separate.
         panel.pixel_area_x.setValue(10)
         self.assertNotEqual(panel.scan_time_label.text(), panel.drift_reference_scan_time_label.text())
+
+    def test_default_scan_settings(self):
+        panel = ParameterPanel()
+        self.addCleanup(panel.close)
+        overview = panel.overview_map_parameters
+        self.assertEqual((overview.scan_area_x, overview.scan_area_y), (5.0, 5.0))
+        self.assertEqual((overview.pixel_area_x, overview.pixel_area_y), (100, 100))
+        self.assertEqual((panel.scan_area_x.value(), panel.pixel_area_x.value()), (5.0, 100))
+        self.assertEqual(panel.integration_time_combo.currentText(), "3.3")
+        self.assertEqual(overview.integration_time, 3.3)
+        self.assertEqual(panel.drift_reference_integration_time.currentText(), "3.3")
+        self.assertEqual(panel._reference_settings.integration_time, 3.3)
+        rapid = panel.rapid_scan_parameters()
+        self.assertEqual((rapid["averaging"], rapid["integration_time"]), (16, 20.1))
+
+    def test_rapid_integration_time_has_the_steps_of_the_image_scans(self):
+        panel = ParameterPanel()
+        self.addCleanup(panel.close)
+
+        def steps(combo):
+            return [combo.itemText(i) for i in range(combo.count())]
+
+        # All but 0 ms.
+        self.assertEqual(steps(panel.rapid_integration_time), steps(panel.integration_time_combo)[1:])
+        before = panel.rapid_point_time_label.text()
+        panel.rapid_integration_time.setCurrentText("9.8")
+        self.assertEqual(panel.rapid_scan_parameters()["integration_time"], 9.8)
+        self.assertNotEqual(panel.rapid_point_time_label.text(), before)
 
     def test_info_lines_sit_below_all_fields_of_their_group(self):
         panel = ParameterPanel()
@@ -493,7 +521,7 @@ class PixelSizeTests(unittest.TestCase):
         self.addCleanup(panel.close)
         panel.rapid_pixels_spectral_bandwidth.setValue(1024)
         panel.rapid_averaging.setValue(45)
-        panel.rapid_integration_time.setValue(20.1)
+        panel.rapid_integration_time.setCurrentText("20.1")
         self.assertEqual(panel.rapid_point_time_label.text(), "Time per point \u2248 0:15:27")
         self.assertEqual(panel.rapid_total_time_label.text(), "Measurement time \u2014 no points")
         panel.set_rapid_points([(1.0, 2.0), (3.0, 4.0), (5.0, 6.0)])

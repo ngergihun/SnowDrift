@@ -129,7 +129,7 @@ class SpectralInfoTests(unittest.TestCase):
             spectral_bandwidth(0)
 
     def test_estimated_duration(self):
-        self.assertAlmostEqual(estimated_duration(401, 67, 67, 9.8, purge_minutes=1), 401 * 67 * 67 * 0.0098 + 60)
+        self.assertAlmostEqual(estimated_duration(401, 67, 67, 9.8, purge_minutes=1), 2 * 401 * 67 * 67 * 0.0098 + 60)
 
     def test_format_hms(self):
         self.assertEqual(format_hms(0), "0:00:00")
@@ -561,8 +561,8 @@ class StepScanGuiTests(unittest.TestCase):
     def test_estimated_time_follows_reference_area_and_purge(self):
         panel = self.window.parameter_panel
         panel.purge_delay.setValue(0)
-        # 5 images of 20 x 30 px at 4.9 ms.
-        expected = 5 * 20 * 30 * 4.9 / 1000
+        # 5 images of 20 x 30 px at 4.9 ms, back and forth.
+        expected = 2 * 5 * 20 * 30 * 4.9 / 1000
         self.assertAlmostEqual(panel.sequence_info()["seconds"], expected)
         panel.purge_delay.setValue(2)
         self.assertAlmostEqual(panel.sequence_info()["seconds"], expected + 120)
@@ -573,7 +573,7 @@ class StepScanGuiTests(unittest.TestCase):
         # The reference area's pixels do.
         panel.drift_reference_pixel_area_x.setValue(40)
         self.assertAlmostEqual(
-            panel.sequence_info()["seconds"], 5 * 40 * 30 * 4.9 / 1000 + 120
+            panel.sequence_info()["seconds"], 2 * 5 * 40 * 30 * 4.9 / 1000 + 120
         )
 
     def test_offline_step_scan_runs_simulated_sequence(self):

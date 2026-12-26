@@ -131,7 +131,7 @@ class RapidDriftTests(unittest.TestCase):
                 self.assertEqual(field.text(), "Not set")
             else:
                 self.assertTrue(field.isEnabled())
-                self.assertEqual(field.value(), getattr(self.panel, name).value())
+                self.assertEqual(field.value(), getattr(self.panel._reference_settings, name))
         self.assertTrue(integration.isEnabled())
         self.assertTrue(overview_tab.isAncestorOf(integration))
         self.assertEqual(integration.currentText(), self.panel.integration_time_combo.currentText())
