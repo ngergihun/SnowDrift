@@ -1895,6 +1895,15 @@ class ImageChannelTests(unittest.TestCase):
         panel.show_scan_area_button.click()
         self.assertIsNone(preview.scan_area_rect())
 
+    def test_the_tip_marker_stays_without_an_overview_area(self):
+        window, preview = self.window, self.window.image_preview
+        window.show()
+        shown = preview.grab().toImage()
+        for control in (window.parameter_panel.scan_area_x, window.parameter_panel.scan_area_y):
+            control.setValue(0)
+            self.assertEqual(preview.grab().toImage(), shown)
+            self.assertIsNotNone(preview._drawn_tip)
+
     def _drag_tip(self, dx=60, dy=40, release=True):
         """Drag the tip marker by (dx, dy) px; returns the target in um."""
         preview = self.window.image_preview

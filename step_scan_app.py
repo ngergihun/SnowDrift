@@ -2150,8 +2150,6 @@ class ImagePreview(QWidget):
 
     def _draw_tip_position_marker(self, painter, canvas):
         self._drawn_tip = None
-        if self.parameters.scan_area_x <= 0 or self.parameters.scan_area_y <= 0:
-            return
         position = self._phys_to_screen(self.tip_position)
         if not canvas.contains(position):
             return
