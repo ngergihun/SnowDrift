@@ -6996,7 +6996,9 @@ class StepScanGui(QMainWindow):
             # yet, so only in the log file.
             log.debug("Showing the image so far failed", exc_info=True)
             self.status_field_4.setText(f"Preview failed: {error}")
-        self._partial_image_shown = True
+        else:
+            # Only now: the first image shown resets the view.
+            self._partial_image_shown = True
 
     def _can_show_partial(self, data):
         """Not without the selected channel, which would change the selection:
