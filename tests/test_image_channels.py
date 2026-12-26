@@ -1852,6 +1852,49 @@ class ImageChannelTests(unittest.TestCase):
         # The last known position stays.
         self.assertEqual(preview.tip_position, QPointF(50.25, 49.75))
 
+    def test_the_scan_area_button_outlines_the_overview_area(self):
+        window, preview = self.window, self.window.image_preview
+        panel = window.parameter_panel
+        window.show()
+        self.assertFalse(panel.show_scan_area_button.isChecked())
+        self.assertIsNone(preview.scan_area_rect())
+        hidden = preview.grab().toImage()
+
+        def assert_outlines(x, y, width, height):
+            rect = preview.scan_area_rect()
+            low = preview._phys_to_screen(QPointF(x - width / 2, y - height / 2))
+            high = preview._phys_to_screen(QPointF(x + width / 2, y + height / 2))
+            for value, expected in (
+                (rect.left(), low.x()), (rect.top(), low.y()),
+                (rect.right(), high.x()), (rect.bottom(), high.y()),
+            ):
+                self.assertAlmostEqual(value, expected)
+
+        panel.show_scan_area_button.click()
+        assert_outlines(50, 50, 5, 5)
+        # It follows the fields.
+        panel.scanner_position_x.setValue(49.5)
+        panel.scanner_position_y.setValue(50.5)
+        panel.scan_area_x.setValue(3)
+        panel.scan_area_y.setValue(2)
+        assert_outlines(49.5, 50.5, 3, 2)
+        self.assertNotEqual(preview.grab().toImage(), hidden)
+        # The mouse pans instead of changing it, and it is no overlay.
+        view = QPointF(preview.view_center)
+        start = preview.scan_area_rect().topLeft().toPoint()
+        QTest.mousePress(preview, Qt.LeftButton, pos=start)
+        QTest.mouseMove(preview, start + QPoint(30, 20))
+        QTest.mouseRelease(preview, Qt.LeftButton, pos=start + QPoint(30, 20))
+        self.assertNotEqual(preview.view_center, view)
+        assert_outlines(49.5, 50.5, 3, 2)
+        self.assertEqual((panel.scan_area_x.value(), panel.scan_area_y.value()), (3, 2))
+        self.assertEqual(preview.overlays, [])
+        panel.scan_area_x.setValue(0)
+        self.assertIsNone(preview.scan_area_rect())
+        panel.scan_area_x.setValue(3)
+        panel.show_scan_area_button.click()
+        self.assertIsNone(preview.scan_area_rect())
+
     def _drag_tip(self, dx=60, dy=40, release=True):
         """Drag the tip marker by (dx, dy) px; returns the target in um."""
         preview = self.window.image_preview

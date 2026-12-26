@@ -738,6 +738,8 @@ MIN_VIEW_SIZE_UM = 0.05
 MAX_VIEW_SIZE_UM = 100.0
 # Qt's largest widget size (QWIDGETSIZE_MAX): no maximum.
 QWIDGETSIZE_MAX = 16777215
+# Outline of the overview scan area in the image.
+SCAN_AREA_COLOR = "#facc15"
 # Radius (px) of the tip marker's ring at scale 1.
 TIP_MARKER_RADIUS = 28
 # The tip can be dragged within this range (um) of the scanner, x and y.
@@ -793,6 +795,8 @@ class ImagePreview(QWidget):
         self.tip_position = QPointF(50.0, 50.0)
         # Where on the screen the tip marker was last drawn; None if outside.
         self._drawn_tip = None
+        # Whether the overview scan area (of `parameters`) is outlined.
+        self.scan_area_visible = False
         self.tip_marker_scale = 1.0
         # Whether the tip marker may be dragged now.
         self.tip_drag_allowed = lambda: True
@@ -845,6 +849,24 @@ class ImagePreview(QWidget):
     def set_parameters(self, parameters):
         self.parameters = parameters
         self.update()
+
+    def set_scan_area_visible(self, visible):
+        """Outline the area of the overview parameters. It is no overlay: only
+        the parameters change it, the mouse does not."""
+        self.scan_area_visible = visible
+        self.update()
+
+    def scan_area_rect(self):
+        """Screen rectangle of the outlined overview scan area; None if it is
+        not shown or has no size."""
+        area = self.parameters
+        if not self.scan_area_visible or area.scan_area_x <= 0 or area.scan_area_y <= 0:
+            return None
+        half = QPointF(area.scan_area_x / 2.0, area.scan_area_y / 2.0)
+        center = QPointF(area.scanner_position_x, area.scanner_position_y)
+        return QRectF(
+            self._phys_to_screen(center - half), self._phys_to_screen(center + half)
+        ).normalized()
 
     def set_image_parameters(self, parameters, reset_view=True):
         self.image_parameters = parameters
@@ -2107,6 +2129,25 @@ class ImagePreview(QWidget):
         if selected and not self.overlay_locked(overlay):
             self._draw_handles(painter, overlay)
 
+    def _draw_scan_area(self, painter, canvas):
+        """The overview scan area, dashed, with a cross at its center."""
+        rect = self.scan_area_rect()
+        if rect is None:
+            return
+        painter.save()
+        painter.setClipRect(canvas.adjusted(-2, -2, 2, 2))
+        painter.setBrush(Qt.NoBrush)
+        center = rect.center()
+        # A dark line below keeps it readable on any colormap.
+        for pen in (QPen(QColor(0, 0, 0, 150), 4), QPen(QColor(SCAN_AREA_COLOR), 2, Qt.DashLine)):
+            painter.setPen(pen)
+            painter.drawRect(rect)
+            pen.setStyle(Qt.SolidLine)
+            painter.setPen(pen)
+            painter.drawLine(center - QPointF(6, 0), center + QPointF(6, 0))
+            painter.drawLine(center - QPointF(0, 6), center + QPointF(0, 6))
+        painter.restore()
+
     def _draw_tip_position_marker(self, painter, canvas):
         self._drawn_tip = None
         if self.parameters.scan_area_x <= 0 or self.parameters.scan_area_y <= 0:
@@ -2188,6 +2229,7 @@ class ImagePreview(QWidget):
             painter.drawLine(x, canvas.top(), x, canvas.bottom())
             painter.drawLine(canvas.left(), y, canvas.right(), y)
 
+        self._draw_scan_area(painter, canvas)
         self._draw_tip_position_marker(painter, canvas)
         painter.save()
         painter.setClipRect(canvas.adjusted(-6, -6, 6, 6))
@@ -3801,6 +3843,7 @@ class ParameterPanel(QWidget):
         self._theme_colors = colors
         for button in self._lock_buttons:
             button.setIcon(self._lock_icon(button.isChecked()))
+        self.show_scan_area_button.setIcon(self._scan_area_icon())
         self._apply_drift_plot_theme()
         if hasattr(self, "rapid_points_grip"):
             self.rapid_points_grip.set_color(colors["muted"])
@@ -3931,10 +3974,20 @@ class ParameterPanel(QWidget):
 
         self.scan_area_x = self._float_spin(0.0, 100.0, decimals=1)
         self.scan_area_y = self._float_spin(0.0, 100.0, decimals=1)
-        form.addRow(
-            "Scan area",
-            self._pair_widget(self.scan_area_x, self.scan_area_y, "um", lockable=False),
+        scan_area_fields = self._pair_widget(
+            self.scan_area_x, self.scan_area_y, "um", lockable=False
         )
+        self.show_scan_area_button = QToolButton()
+        self.show_scan_area_button.setCheckable(True)
+        self.show_scan_area_button.setIcon(self._scan_area_icon())
+        self.show_scan_area_button.setIconSize(QPixmap(22, 22).size())
+        self.show_scan_area_button.setToolTip("Show the scan area in the image")
+        self.show_scan_area_button.setAccessibleName("Show the scan area in the image")
+        self.show_scan_area_button.setFixedSize(28, 28)
+        # Before the unit, above the lock button of the pixel area.
+        row = scan_area_fields.layout()
+        row.insertWidget(row.count() - 2, self.show_scan_area_button)
+        form.addRow("Scan area", scan_area_fields)
 
         self.pixel_area_x = self._int_spin(0, MAX_PIXELS)
         self.pixel_area_y = self._int_spin(0, MAX_PIXELS)
@@ -4901,6 +4954,22 @@ class ParameterPanel(QWidget):
         layout.addWidget(plus)
         return widget
 
+    def _scan_area_icon(self):
+        pixmap = QPixmap(22, 22)
+        pixmap.fill(Qt.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
+        color = QColor(self._theme_colors["text"])
+        pen = QPen(color, 1.8)
+        pen.setDashPattern([2.2, 1.6])
+        painter.setPen(pen)
+        painter.drawRect(QRectF(4, 4, 14, 14))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(color)
+        painter.drawEllipse(QPointF(11, 11), 2, 2)
+        painter.end()
+        return QIcon(pixmap)
+
     def _lock_icon(self, locked):
         pixmap = QPixmap(22, 22)
         pixmap.fill(Qt.transparent)
@@ -5460,6 +5529,9 @@ class StepScanGui(QMainWindow):
         self.image_preview = ImagePreview()
         self.image_preview.set_theme_colors(self.theme_colors)
         self.parameter_panel.parameters_changed.connect(self.image_preview.set_parameters)
+        self.parameter_panel.show_scan_area_button.toggled.connect(
+            self.image_preview.set_scan_area_visible
+        )
         self.parameter_panel.active_tab_changed.connect(self._update_overlay_tools_state)
         self.image_preview.scan_region_selected.connect(self._reference_area_selected)
         self.image_preview.overlay_drawn.connect(self._overlay_drawn)
