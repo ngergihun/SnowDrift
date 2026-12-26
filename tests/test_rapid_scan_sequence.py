@@ -713,16 +713,17 @@ class ReferenceImageTests(unittest.TestCase):
         image = preview.reference_image
         self.assertEqual((image.width(), image.height()), (4, 3))
         rect = preview.reference_image_rect()
-        expected_top_left = preview._phys_to_screen(QPointF(40.0, 55.0))
-        expected_bottom_right = preview._phys_to_screen(QPointF(60.0, 45.0))
+        # y grows downwards on screen: low y is the top edge.
+        expected_top_left = preview._phys_to_screen(QPointF(40.0, 45.0))
+        expected_bottom_right = preview._phys_to_screen(QPointF(60.0, 55.0))
         self.assertAlmostEqual(rect.left(), expected_top_left.x())
         self.assertAlmostEqual(rect.top(), expected_top_left.y())
         self.assertAlmostEqual(rect.right(), expected_bottom_right.x())
         self.assertAlmostEqual(rect.bottom(), expected_bottom_right.y())
-        # Its own range and the amplitude colormap; row 0 at the bottom.
+        # Its own range and the amplitude colormap; row 0 at the top.
         lut = preview._colormap_lut(preview.channel_colormaps["amplitude"])
-        self.assertEqual(image.pixelColor(0, 2).getRgb()[:3], tuple(int(v) for v in lut[0]))
-        self.assertEqual(image.pixelColor(3, 0).getRgb()[:3], tuple(int(v) for v in lut[255]))
+        self.assertEqual(image.pixelColor(0, 0).getRgb()[:3], tuple(int(v) for v in lut[0]))
+        self.assertEqual(image.pixelColor(3, 2).getRgb()[:3], tuple(int(v) for v in lut[255]))
         preview.grab()
 
     def test_moving_the_rectangle_hides_the_scan_and_deleting_it_clears_it(self):
@@ -1091,7 +1092,7 @@ class RapidScanGuiTests(unittest.TestCase):
         self.assertIsNotNone(preview.reference_image)
         self.assertEqual(preview.reference_image_channel, DRIFT_CHANNEL)
         rect = preview.reference_image_rect()
-        corner = preview._phys_to_screen(QPointF(49.5, 50.5))
+        corner = preview._phys_to_screen(QPointF(49.5, 49.5))
         self.assertAlmostEqual(rect.left(), corner.x())
         self.assertAlmostEqual(rect.top(), corner.y())
         preview.grab()
